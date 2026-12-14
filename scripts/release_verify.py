@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import json
 import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 SEMVER_TAG_RE = re.compile(
     r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
@@ -308,6 +310,249 @@ def build_release_artifacts(
     return checksums
 
 
+def _load_expected_release_assets(artifacts_dir: Path) -> Dict[str, str]:
+    """Verify local SHA256SUMS.txt and return expected uploadable filename -> SHA-256 map."""
+    out_dir = artifacts_dir.resolve()
+    sums_path = out_dir / "SHA256SUMS.txt"
+    if not sums_path.is_file():
+        raise FileNotFoundError(f"Checksum manifest missing: '{sums_path}'")
+
+    verified = verify_checksum_manifest(sums_path)
+    expected: Dict[str, str] = dict(verified)
+    expected["SHA256SUMS.txt"] = sha256_file(sums_path)
+
+    unexpected_local = sorted(
+        p.name for p in out_dir.iterdir() if p.is_file() and p.name not in expected
+    )
+    if unexpected_local:
+        raise RuntimeError(
+            f"Unexpected local file(s) in release artifacts directory '{out_dir}': {unexpected_local}"
+        )
+    return expected
+
+
+def inspect_existing_release(tag: str) -> Optional[Dict[str, Any]]:
+    """Preflight check returning structured GitHub Release metadata, or None if no release exists."""
+    proc = subprocess.run(
+        [
+            "gh",
+            "release",
+            "view",
+            tag,
+            "--json",
+            "tagName,isDraft,isPrerelease,name,url,assets",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        err_lower = err.lower()
+        if "release not found" in err_lower or "http 404" in err_lower:
+            return None
+        raise RuntimeError(f"Release preflight check failed for '{tag}': {err}")
+
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON returned by gh release view for '{tag}': {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"Unexpected release metadata payload for '{tag}': {type(data).__name__}"
+        )
+    return data
+
+
+def _verify_existing_release_state(
+    tag: str,
+    release_meta: Dict[str, Any],
+    expected_assets: Dict[str, str],
+) -> Tuple[List[str], List[str]]:
+    """Validate release tag metadata, asset uniqueness, and remote asset SHA-256 checksums.
+
+    Returns (verified_existing_names, missing_expected_names).
+    """
+    actual_tag = release_meta.get("tagName")
+    if actual_tag != tag:
+        raise RuntimeError(f"Existing release tag mismatch: expected '{tag}', got '{actual_tag}'.")
+
+    raw_assets = release_meta.get("assets") or []
+    asset_names = [a.get("name") for a in raw_assets if isinstance(a, dict) and a.get("name")]
+
+    counts = Counter(asset_names)
+    duplicates = sorted(name for name, count in counts.items() if count > 1)
+    if duplicates:
+        raise RuntimeError(
+            f"Duplicate release asset(s) detected on '{tag}': {duplicates}. "
+            "Automatic recovery refuses to delete or overwrite assets; investigate manually."
+        )
+
+    existing_set = set(asset_names)
+    expected_set = set(expected_assets.keys())
+    extra_assets = sorted(existing_set - expected_set)
+    if extra_assets:
+        raise RuntimeError(
+            f"Unexpected extra release asset(s) found on '{tag}': {extra_assets}. "
+            "Automatic recovery refuses to alter unexpected remote assets; investigate manually."
+        )
+
+    verified_existing: List[str] = []
+    present_expected = sorted(existing_set & expected_set)
+    if present_expected:
+        with tempfile.TemporaryDirectory(prefix="gh_release_verify_") as dl_dir:
+            dl_root = Path(dl_dir)
+            for asset_name in present_expected:
+                target_file = dl_root / asset_name
+                dl_proc = subprocess.run(
+                    ["gh", "release", "download", tag, "-p", asset_name, "-O", str(target_file)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if dl_proc.returncode != 0 or not target_file.is_file():
+                    err = (dl_proc.stderr or dl_proc.stdout or "").strip()
+                    raise RuntimeError(
+                        f"Failed to download existing asset '{asset_name}' for verification: {err}"
+                    )
+                remote_sha = sha256_file(target_file)
+                local_sha = expected_assets[asset_name]
+                if remote_sha != local_sha:
+                    raise RuntimeError(
+                        f"Checksum mismatch for existing release asset '{asset_name}' on '{tag}': "
+                        f"remote={remote_sha} != local={local_sha}. "
+                        "Refusing to overwrite existing asset automatically; manual investigation required."
+                    )
+                verified_existing.append(asset_name)
+
+    missing_names = sorted(expected_set - existing_set)
+    return verified_existing, missing_names
+
+
+def publish_or_recover_release(
+    tag: str,
+    artifacts_dir: Path,
+    notes_file: Path,
+) -> Dict[str, Any]:
+    """Idempotently publish a GitHub Release or recover an incomplete draft without overwrites."""
+    parse_semver_tag(tag)
+    expected_assets = _load_expected_release_assets(artifacts_dir)
+    if not notes_file.is_file():
+        raise FileNotFoundError(f"Release notes file missing: '{notes_file}'")
+
+    existing = inspect_existing_release(tag)
+    is_prerelease = "-" in tag[1:]
+
+    # Path 1: No release exists -> normal creation + post-create verification
+    if existing is None:
+        asset_paths = [str((artifacts_dir / name).resolve()) for name in sorted(expected_assets)]
+        cmd = [
+            "gh",
+            "release",
+            "create",
+            tag,
+            *asset_paths,
+            "--verify-tag",
+            "--title",
+            f"Release {tag}",
+            "--notes-file",
+            str(notes_file.resolve()),
+        ]
+        if is_prerelease:
+            cmd.append("--prerelease")
+
+        create_proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if create_proc.returncode != 0:
+            err = (create_proc.stderr or create_proc.stdout or "").strip()
+            raise RuntimeError(f"Failed to create GitHub Release '{tag}': {err}")
+
+        created_meta = inspect_existing_release(tag)
+        if created_meta is None:
+            raise RuntimeError(
+                f"GitHub Release '{tag}' created cleanly on CLI, but follow-up view returned not found."
+            )
+        verified_assets, missing = _verify_existing_release_state(
+            tag, created_meta, expected_assets
+        )
+        if missing:
+            raise RuntimeError(
+                f"Post-create verification detected missing asset(s) on '{tag}': {missing}"
+            )
+        return {
+            "status": "created",
+            "tag": tag,
+            "url": created_meta.get("url"),
+            "verified_existing_assets": [],
+            "uploaded_assets": verified_assets,
+        }
+
+    # Path 2: Release exists -> validate tag, duplicates, extras, and remote asset checksums
+    is_draft = bool(existing.get("isDraft"))
+    verified_existing, missing_names = _verify_existing_release_state(
+        tag, existing, expected_assets
+    )
+
+    if not is_draft:
+        if missing_names:
+            raise RuntimeError(
+                f"Existing published release '{tag}' is missing expected asset(s): {missing_names}. "
+                "Refusing to alter an already-published release automatically; manual investigation required."
+            )
+        return {
+            "status": "already_published_verified",
+            "tag": tag,
+            "url": existing.get("url"),
+            "verified_existing_assets": verified_existing,
+            "uploaded_assets": [],
+        }
+
+    # Path 3: Existing DRAFT release -> upload only missing assets (never overwrite), re-verify, publish
+    uploaded: List[str] = []
+    if missing_names:
+        missing_paths = [str((artifacts_dir / name).resolve()) for name in missing_names]
+        upload_proc = subprocess.run(
+            ["gh", "release", "upload", tag, *missing_paths],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if upload_proc.returncode != 0:
+            err = (upload_proc.stderr or upload_proc.stdout or "").strip()
+            raise RuntimeError(
+                f"Partial upload failure while uploading missing asset(s) {missing_names} to draft '{tag}': {err}"
+            )
+        uploaded = list(missing_names)
+
+        # Re-inspect and re-verify complete asset set after upload
+        refreshed = inspect_existing_release(tag)
+        if refreshed is None:
+            raise RuntimeError(f"Draft release '{tag}' disappeared before verification.")
+        _, still_missing = _verify_existing_release_state(tag, refreshed, expected_assets)
+        if still_missing:
+            raise RuntimeError(
+                f"Post-upload verification failed: asset(s) still missing on '{tag}': {still_missing}"
+            )
+
+    edit_proc = subprocess.run(
+        ["gh", "release", "edit", tag, "--draft=false"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if edit_proc.returncode != 0:
+        err = (edit_proc.stderr or edit_proc.stdout or "").strip()
+        raise RuntimeError(f"Failed to finalize draft release '{tag}': {err}")
+
+    return {
+        "status": "recovered_draft_published",
+        "tag": tag,
+        "url": existing.get("url"),
+        "verified_existing_assets": verified_existing,
+        "uploaded_assets": uploaded,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Release verification & artifact builder.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -324,10 +569,18 @@ def main() -> int:
     p_bld.add_argument("--output-dir", type=Path, default=Path("dist/release-artifacts"))
     p_bld.add_argument("--notes-file", type=Path, default=None)
 
+    p_pub = sub.add_parser(
+        "publish-release",
+        help="Preflight existing release and idempotently publish or recover without overwriting.",
+    )
+    p_pub.add_argument("--tag", required=True)
+    p_pub.add_argument("--artifacts-dir", type=Path, required=True)
+    p_pub.add_argument("--notes-file", type=Path, required=True)
+
     args = parser.parse_args()
-    root = args.repo_root.resolve()
 
     if args.command == "verify-tag":
+        root = args.repo_root.resolve()
         vers = verify_version_consistency(args.tag, root)
         tag_sha, main_sha = verify_tag_reachability(
             root, tag_ref=args.tag_ref, main_ref=args.main_ref
@@ -339,6 +592,7 @@ def main() -> int:
         return 0
 
     if args.command == "build-artifacts":
+        root = args.repo_root.resolve()
         sums = build_release_artifacts(
             tag=args.tag,
             repo_root=root,
@@ -348,6 +602,21 @@ def main() -> int:
         print(f"[PASS] Built and checksummed {len(sums)} release artifacts cleanly.")
         for fname, digest in sums.items():
             print(f"  - {fname}: {digest}")
+        return 0
+
+    if args.command == "publish-release":
+        res = publish_or_recover_release(
+            tag=args.tag,
+            artifacts_dir=args.artifacts_dir,
+            notes_file=args.notes_file,
+        )
+        print(
+            f"[PASS] Release '{res['tag']}' status={res['status']}, "
+            f"verified_existing={len(res['verified_existing_assets'])}, "
+            f"uploaded={len(res['uploaded_assets'])}"
+        )
+        if res.get("url"):
+            print(f"Release URL: {res['url']}")
         return 0
 
     return 1
