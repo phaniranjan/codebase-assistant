@@ -648,6 +648,88 @@ class TestMCPServerIntegration(unittest.TestCase):
                 be = MCPBackend(is_live=True, allow_fallback=True)
                 self.assertFalse(be.is_live)
 
+    def test_set_active_repository_rebuilds_incompatible_vector_index(self):
+        """Verify stale vector indexes with incompatible model fingerprints are rebuilt automatically."""
+        from codebase_assistant.embeddings.vector_store import VectorStore
+        from codebase_assistant.ingestion.indexer import IncrementalIndexer
+
+        # Pre-seed index and incompatible stale vector store in self.cache_dir
+        indexer = IncrementalIndexer(self.repo_dir, cache_dir=self.cache_dir)
+        indexer.index(rebuild=True)
+        chunks = indexer.load_chunks()
+        first_cid = next(iter(chunks.keys()))
+
+        stale_store = VectorStore(
+            dimension=4,
+            fingerprint={
+                "provider": "GeminiEmbeddingProvider",
+                "model_name": "text-embedding-004",
+                "dimension": 4,
+            },
+        )
+        stale_store.add([first_cid], [[1.0, 0.0, 0.0, 0.0]])
+        stale_store.save(self.cache_dir / "vector_index.json")
+
+        # Activate repository with offline mock backend: must detect mismatch & rebuild cleanly
+        res = self.backend.set_active_repository(
+            repository_path=str(self.repo_dir),
+            cache_dir=str(self.cache_dir),
+        )
+        self.assertEqual(res["status"], "ready")
+        self.assertEqual(res["total_vectors"], len(chunks))
+        assert self.backend.vector_store is not None
+        self.assertEqual(
+            self.backend.vector_store.fingerprint.get("model_name"), "mock-embedding-v1"
+        )
+
+    def test_set_active_repository_rebuild_failure_preserves_cache_and_blocks_incompatible_vectors(
+        self,
+    ):
+        """Verify failed cache rebuild reports error clearly, preserves disk cache, and serves no incompatible vectors."""
+        from codebase_assistant.embeddings.vector_store import VectorStore
+        from codebase_assistant.ingestion.indexer import IncrementalIndexer
+
+        # Seed an incompatible cached vector store (retired model) in self.cache_dir
+        indexer = IncrementalIndexer(self.repo_dir, cache_dir=self.cache_dir)
+        indexer.index(rebuild=True)
+        chunks = indexer.load_chunks()
+        first_cid = next(iter(chunks.keys()))
+
+        stale_store = VectorStore(
+            dimension=4,
+            fingerprint={
+                "provider": "GeminiEmbeddingProvider",
+                "model_name": "text-embedding-004",
+                "dimension": 4,
+            },
+        )
+        stale_store.add([first_cid], [[1.0, 0.0, 0.0, 0.0]])
+        vec_path = self.cache_dir / "vector_index.json"
+        stale_store.save(vec_path)
+        orig_cache_bytes = vec_path.read_bytes()
+
+        with patch.object(
+            self.backend.emb_provider,
+            "embed_documents",
+            side_effect=RuntimeError("Simulated API outage during rebuild"),
+        ):
+            res = self._call_tool(
+                "set_active_repository",
+                {"repository_path": str(self.repo_dir), "cache_dir": str(self.cache_dir)},
+            )
+            text = self._get_text(res)
+            self.assertIn("Error setting active repository", text)
+            self.assertIn("Vector index rebuild failed", text)
+            self.assertIn("Simulated API outage during rebuild", text)
+
+        # On-disk cache must remain byte-for-byte untouched
+        self.assertEqual(vec_path.read_bytes(), orig_cache_bytes)
+
+        # Server must NOT hold incompatible vectors or serve search results from stale cache
+        self.assertIsNone(self.backend.retriever)
+        search_res = self._call_tool("search_codebase", {"query": "AuthHandler"})
+        self.assertIn("No active repository selected", self._get_text(search_res))
+
 
 if __name__ == "__main__":
     unittest.main()

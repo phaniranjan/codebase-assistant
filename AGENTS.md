@@ -53,7 +53,7 @@ The codebase follows a strictly modular architecture across seven core domains:
 
 - `src/codebase_assistant/embeddings/`:
   - `base.py`: Abstract `EmbeddingProvider` interface.
-  - `gemini.py`: Google Gemini text embedding implementation (`text-embedding-004`).
+  - `gemini.py`: Google Gemini embedding implementation (`gemini-embedding-2`).
   - `mock.py`: Deterministic hash-based mock embedding provider for zero-network testing.
   - `vector_store.py`: Local cosine similarity vector index supporting add, delete, query, and persistence.
   - `manager.py`: Embedding synchronization orchestrator tracking incremental chunk hashes.

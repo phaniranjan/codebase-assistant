@@ -30,6 +30,16 @@ class BaseEmbeddingProvider(ABC):
         """Generate embedding vectors for a batch of text pieces."""
         pass
 
+    def embed_query(self, query: str) -> List[float]:
+        """Generate an embedding vector for a search query (default delegates to embed_text)."""
+        return self.embed_text(query)
+
+    def embed_documents(
+        self, documents: List[str], titles: Optional[List[Optional[str]]] = None
+    ) -> List[List[float]]:
+        """Generate embedding vectors for retrieval documents (default delegates to embed_batch)."""
+        return self.embed_batch(documents)
+
 
 class BaseVectorStore(ABC):
     """Abstract interface for local vector storage and nearest-neighbor search."""
