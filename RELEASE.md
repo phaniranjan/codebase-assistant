@@ -108,7 +108,7 @@ When a `v*` tag is pushed, `.github/workflows/release.yml` automatically:
 4. Runs formatting, import sorting, `mypy`, full unit tests, and adversarial security tests.
 5. Builds the Python wheel, source tarball (`.tar.gz`), and deterministic `repository-qa.zip` skill package (verifying root `SKILL.md`, hygiene checks, size < 50 MB, and identical dual-build SHA-256).
 6. Generates and verifies `SHA256SUMS.txt` across all release artifacts.
-7. Publishes a GitHub Release containing the verified artifacts only after every prior check succeeds.
+7. Creates a draft GitHub Release (`--draft`), uploads verified artifacts, re-verifies remote asset names and SHA-256 checksums against `SHA256SUMS.txt`, and publishes (`--draft=false`) only after verification passes.
 
 ---
 
@@ -122,7 +122,45 @@ When a `v*` tag is pushed, `.github/workflows/release.yml` automatically:
 
 ---
 
-## 6. External Distribution Approval (PyPI & Agensi.io)
+## 6. GitHub Release Publication Failure and Recovery
+
+`.github/workflows/release.yml` delegates publication to `scripts/release_verify.py publish-release`, which always creates new releases as a **draft** (`--draft`), verifies uploaded asset names and SHA-256 checksums before publishing (`--draft=false`), and **never** deletes or overwrites existing assets (`--clobber` is strictly prohibited).
+
+### Failure Classification & Response Matrix
+
+| Failure Point | Safe to Auto-Retry? | What Happens & Exact Action |
+| :--- | :---: | :--- |
+| **1. Failure before release creation** *(validation, test suite, build failure, or `gh release view` transient API 5xx)* | **Yes** | No GitHub Release exists yet. Fix underlying issue (if validation failed) or re-run the failed workflow job (`gh run rerun <run_id> --failed`). |
+| **2. Failure after draft release creation (zero assets uploaded)** | **Yes** | Preflight detects the draft with empty asset list, uploads the verified artifact set + `SHA256SUMS.txt`, re-verifies remote counts/checksums, and publishes (`--draft=false`). |
+| **3. Failure during partial asset upload to a draft** | **Yes** | Preflight downloads already-uploaded assets, compares SHA-256 against `SHA256SUMS.txt`, skips matching assets without overwriting, uploads **only** missing assets, re-verifies all assets, and publishes. |
+| **4. Failure during local or remote checksum verification** | **Investigate First** | If local `sha256sum -c SHA256SUMS.txt` fails, re-run from scratch (`gh run rerun <run_id>` — full workflow, not only publish job). If a **remote** existing asset fails checksum comparison, automated recovery **stops immediately without overwriting**. |
+| **5. Failure after release publication completes** *(e.g. post-publish step or duplicate workflow trigger)* | **Safe Rerun** | Preflight verifies `tagName`, all expected assets, and matching SHA-256 checksums on the existing published release, and exits `0` (`already_published_verified`) without mutating title, notes, tag, or assets. |
+| **6. Checksum mismatch, duplicate/extra assets, wrong tag/`isPrerelease` metadata, or published release missing assets** | **No — Manual Only** | Automated recovery fails loudly and refuses to overwrite or delete remote assets or alter an already-published release. A maintainer must inspect manually. |
+
+### Safe Workflow Rerun Procedure
+
+1. Inspect the workflow run and current remote release state:
+   ```bash
+   gh run view <run_id> --log-failed
+   gh release view vX.Y.Z --json tagName,isDraft,isPrerelease,url,assets
+   ```
+2. Verify remote asset hashes against the workflow artifact `SHA256SUMS.txt`:
+   ```bash
+   gh release download vX.Y.Z -D /tmp/check_vX.Y.Z
+   (cd /tmp/check_vX.Y.Z && sha256sum -c SHA256SUMS.txt)
+   ```
+3. **If the release is a clean draft or already complete with matching checksums**, safely rerun the workflow:
+   ```bash
+   gh run rerun <run_id> --failed
+   ```
+4. **If manual intervention is required** *(checksum mismatch, rogue extra/duplicate asset, or incomplete published release)*:
+   - Never force-overwrite assets on an immutable published release or push a moved tag.
+   - If the corrupted asset sits on an unpublished **draft** only, delete/replace the corrupted draft asset manually after verifying root cause, or discard the draft and cut a clean forward patch release (`vX.Y.(Z+1)`).
+   - If the release was already **published** with corrupted/incomplete assets, treat `vX.Y.Z` as compromised in release notes, fix forward, and release `vX.Y.(Z+1)`.
+
+---
+
+## 7. External Distribution Approval (PyPI & Agensi.io)
 
 Automated workflows **never** publish to PyPI or upload skills to Agensi.io.
 - **PyPI Publishing**: Requires explicit maintainer review of built `.whl`/`.tar.gz` artifacts from the GitHub Release and manual/trusted publication sign-off.
@@ -130,7 +168,7 @@ Automated workflows **never** publish to PyPI or upload skills to Agensi.io.
 
 ---
 
-## 7. Release History
+## 8. Release History
 
 | Tag | Commit SHA | Summary & Notes |
 | :--- | :--- | :--- |

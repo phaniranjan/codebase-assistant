@@ -145,7 +145,9 @@ class TestWorkflowAndGovernanceConfigs(unittest.TestCase):
         self.assertIn("scripts/release_verify.py verify-tag", text)
         self.assertIn("scripts/release_verify.py build-artifacts", text)
         self.assertIn("sha256sum -c SHA256SUMS.txt", text)
-        self.assertIn("gh release create", text)
+        self.assertIn("scripts/release_verify.py publish-release", text)
+        self.assertNotIn("--clobber", text)
+        self.assertNotIn("--clobber", RELEASE_VERIFY_SCRIPT.read_text(encoding="utf-8"))
 
         # Must never auto-publish to PyPI or Agensi.io
         lower = text.lower()
@@ -318,6 +320,478 @@ class TestReleaseVerificationScript(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 self.rv.verify_checksum_manifest(manifest)
             self.assertIn("Checksum mismatch", str(ctx.exception))
+
+
+class _FakeGitHubReleaseBackend:
+    """In-memory state machine simulating `gh release` CLI subcommands cleanly."""
+
+    def __init__(self) -> None:
+        self.release: dict | None = None
+        self.remote_assets: dict[str, bytes] = {}
+        self.duplicate_asset_names: list[str] = []
+        self.commands: list[list[str]] = []
+        self.fail_on_view: str | None = None
+        self.fail_on_edit: str | None = None
+        self.fail_upload_after_count: int | None = None
+        self._upload_calls = 0
+
+    def handle_subprocess(self, cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+        self.commands.append(list(cmd))
+        # Guard: --clobber and release delete must NEVER be invoked
+        assert "--clobber" not in cmd, f"Forbidden --clobber in gh command: {cmd}"
+        assert cmd[:3] != ["gh", "release", "delete"], f"Forbidden release delete: {cmd}"
+
+        if cmd[:3] == ["gh", "release", "view"]:
+            if self.fail_on_view:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=self.fail_on_view)
+            if self.release is None:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="release not found")
+            asset_names = list(self.remote_assets.keys()) + list(self.duplicate_asset_names)
+            payload = {
+                "tagName": self.release["tagName"],
+                "isDraft": self.release["isDraft"],
+                "isPrerelease": self.release["isPrerelease"],
+                "name": self.release["name"],
+                "url": self.release["url"],
+                "assets": [{"name": n} for n in asset_names],
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        if cmd[:3] == ["gh", "release", "download"]:
+            pattern = cmd[cmd.index("-p") + 1]
+            out_file = Path(cmd[cmd.index("-O") + 1])
+            if pattern not in self.remote_assets:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr=f"asset '{pattern}' not found"
+                )
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(self.remote_assets[pattern])
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        if cmd[:3] == ["gh", "release", "create"]:
+            tag = cmd[3]
+            skip_next = False
+            files: list[Path] = []
+            for arg in cmd[4:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if arg in ("--title", "--notes-file", "--notes"):
+                    skip_next = True
+                    continue
+                if arg.startswith("-"):
+                    continue
+                candidate = Path(arg)
+                if candidate.is_file():
+                    files.append(candidate)
+            self.release = {
+                "tagName": tag,
+                "isDraft": "--draft" in cmd,
+                "isPrerelease": "--prerelease" in cmd,
+                "name": f"Release {tag}",
+                "url": f"https://github.com/phaniranjan/codebase-assistant/releases/tag/{tag}",
+            }
+            for f in files:
+                self.remote_assets[f.name] = f.read_bytes()
+            return subprocess.CompletedProcess(cmd, 0, stdout=self.release["url"], stderr="")
+
+        if cmd[:3] == ["gh", "release", "upload"]:
+            self._upload_calls += 1
+            files = [Path(a) for a in cmd[4:] if not a.startswith("-")]
+            for idx, f in enumerate(files):
+                if self.fail_upload_after_count is not None and idx >= self.fail_upload_after_count:
+                    return subprocess.CompletedProcess(
+                        cmd, 1, stdout="", stderr="HTTP 502 Bad Gateway during upload"
+                    )
+                assert (
+                    f.name not in self.remote_assets
+                ), f"Attempted overwrite of existing asset '{f.name}'"
+                self.remote_assets[f.name] = f.read_bytes()
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        if cmd[:3] == ["gh", "release", "edit"]:
+            assert self.release is not None
+            if self.fail_on_edit:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=self.fail_on_edit)
+            if "--draft=false" in cmd:
+                self.release["isDraft"] = False
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        raise AssertionError(f"Unexpected command invoked in test: {cmd}")
+
+
+class TestReleasePublicationRecovery(unittest.TestCase):
+    """TDD suite verifying idempotent preflight, asset checksum recovery, and safety invariants."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.rv = _load_release_verify()
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp_dir.name)
+        self.artifacts_dir = self.root / "artifacts"
+        self.artifacts_dir.mkdir()
+        self.notes_file = self.root / "RELEASE_NOTES.md"
+        self.notes_file.write_text("## Release v0.3.0\n", encoding="utf-8")
+
+        self.wheel = self.artifacts_dir / "codebase_assistant-0.3.0-py3-none-any.whl"
+        self.sdist = self.artifacts_dir / "codebase_assistant-0.3.0.tar.gz"
+        self.zip_pkg = self.artifacts_dir / "repository-qa.zip"
+        self.wheel.write_bytes(b"wheel-content-v030")
+        self.sdist.write_bytes(b"sdist-content-v030")
+        self.zip_pkg.write_bytes(b"skill-zip-content-v030")
+
+        self.sums_file = self.artifacts_dir / "SHA256SUMS.txt"
+        self.rv.write_checksum_manifest([self.wheel, self.sdist, self.zip_pkg], self.sums_file)
+
+        self.backend = _FakeGitHubReleaseBackend()
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    def _run_publish(self, tag: str = "v0.3.0") -> dict:
+        with patch.object(self.rv.subprocess, "run", side_effect=self.backend.handle_subprocess):
+            return self.rv.publish_or_recover_release(
+                tag=tag,
+                artifacts_dir=self.artifacts_dir,
+                notes_file=self.notes_file,
+            )
+
+    def test_1_no_existing_release_creates_draft_verifies_then_publishes(self) -> None:
+        result = self._run_publish()
+        self.assertEqual(result["status"], "created")
+        self.assertIsNotNone(self.backend.release)
+        assert self.backend.release is not None
+        self.assertFalse(self.backend.release["isDraft"])
+        self.assertEqual(
+            set(self.backend.remote_assets.keys()),
+            {self.wheel.name, self.sdist.name, self.zip_pkg.name, "SHA256SUMS.txt"},
+        )
+        create_cmds = [c for c in self.backend.commands if c[:3] == ["gh", "release", "create"]]
+        self.assertEqual(len(create_cmds), 1)
+        self.assertIn("--draft", create_cmds[0])
+        self.assertIn("--verify-tag", create_cmds[0])
+
+        # Publish step (--draft=false) must happen strictly AFTER upload, re-fetch view, and download verification
+        cmd_prefixes = [c[:3] for c in self.backend.commands]
+        idx_create = cmd_prefixes.index(["gh", "release", "create"])
+        idx_upload = cmd_prefixes.index(["gh", "release", "upload"])
+        idx_last_download = (
+            len(cmd_prefixes) - 1 - cmd_prefixes[::-1].index(["gh", "release", "download"])
+        )
+        idx_edit = cmd_prefixes.index(["gh", "release", "edit"])
+        self.assertLess(idx_create, idx_upload)
+        self.assertLess(idx_upload, idx_last_download)
+        self.assertLess(idx_last_download, idx_edit)
+
+    def test_2_existing_draft_with_no_assets_uploads_and_publishes(self) -> None:
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": True,
+            "isPrerelease": False,
+            "name": "Release v0.3.0",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        result = self._run_publish()
+        self.assertEqual(result["status"], "recovered_draft_published")
+        self.assertFalse(self.backend.release["isDraft"])
+        self.assertEqual(len(result["uploaded_assets"]), 4)
+        self.assertEqual(result["verified_existing_assets"], [])
+
+    def test_3_existing_draft_with_partial_matching_assets_uploads_only_missing(self) -> None:
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": True,
+            "isPrerelease": False,
+            "name": "Release v0.3.0",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        self.backend.remote_assets[self.wheel.name] = self.wheel.read_bytes()
+        self.backend.remote_assets[self.sdist.name] = self.sdist.read_bytes()
+
+        result = self._run_publish()
+        self.assertEqual(result["status"], "recovered_draft_published")
+        self.assertEqual(
+            sorted(result["verified_existing_assets"]),
+            sorted([self.sdist.name, self.wheel.name]),
+        )
+        self.assertEqual(sorted(result["uploaded_assets"]), ["SHA256SUMS.txt", self.zip_pkg.name])
+        upload_cmds = [c for c in self.backend.commands if c[:3] == ["gh", "release", "upload"]]
+        self.assertEqual(len(upload_cmds), 1)
+        uploaded_basenames = {
+            Path(arg).name for arg in upload_cmds[0][4:] if not arg.startswith("-")
+        }
+        self.assertEqual(uploaded_basenames, {"SHA256SUMS.txt", self.zip_pkg.name})
+        self.assertFalse(self.backend.release["isDraft"])
+
+    def test_4_existing_published_release_with_matching_assets_no_mutation(self) -> None:
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": False,
+            "isPrerelease": False,
+            "name": "Existing Title",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        for p in (self.wheel, self.sdist, self.zip_pkg, self.sums_file):
+            self.backend.remote_assets[p.name] = p.read_bytes()
+
+        result = self._run_publish()
+        self.assertEqual(result["status"], "already_published_verified")
+        self.assertEqual(result["uploaded_assets"], [])
+        mutating = [
+            c
+            for c in self.backend.commands
+            if c[:3]
+            in (["gh", "release", "create"], ["gh", "release", "upload"], ["gh", "release", "edit"])
+        ]
+        self.assertEqual(mutating, [])
+        self.assertEqual(self.backend.release["name"], "Existing Title")
+
+    def test_5_matching_checksum_verified_and_skipped(self) -> None:
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": True,
+            "isPrerelease": False,
+            "name": "Release v0.3.0",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        self.backend.remote_assets[self.zip_pkg.name] = self.zip_pkg.read_bytes()
+        result = self._run_publish()
+        self.assertEqual(result["verified_existing_assets"], [self.zip_pkg.name])
+        self.assertNotIn(self.zip_pkg.name, result["uploaded_assets"])
+
+    def test_6_mismatching_checksum_fails_without_overwrite(self) -> None:
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": True,
+            "isPrerelease": False,
+            "name": "Release v0.3.0",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        corrupted = b"corrupted-remote-zip"
+        self.backend.remote_assets[self.zip_pkg.name] = corrupted
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_publish()
+        self.assertIn("Checksum mismatch", str(ctx.exception))
+        self.assertIn(self.zip_pkg.name, str(ctx.exception))
+        # Remote asset must remain untouched (no automatic overwrite or delete)
+        self.assertEqual(self.backend.remote_assets[self.zip_pkg.name], corrupted)
+        mutating = [
+            c
+            for c in self.backend.commands
+            if c[:3] in (["gh", "release", "upload"], ["gh", "release", "edit"])
+        ]
+        self.assertEqual(mutating, [])
+
+    def test_7_missing_asset_upload_and_post_upload_verification(self) -> None:
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": True,
+            "isPrerelease": False,
+            "name": "Release v0.3.0",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        for p in (self.wheel, self.sdist, self.zip_pkg):
+            self.backend.remote_assets[p.name] = p.read_bytes()
+
+        result = self._run_publish()
+        self.assertEqual(result["uploaded_assets"], ["SHA256SUMS.txt"])
+        view_cmds = [c for c in self.backend.commands if c[:3] == ["gh", "release", "view"]]
+        # Preflight view + post-upload verification view
+        self.assertGreaterEqual(len(view_cmds), 2)
+
+    def test_8_unexpected_extra_or_duplicate_assets_fail(self) -> None:
+        # Case A: extra unexpected asset
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": True,
+            "isPrerelease": False,
+            "name": "Release v0.3.0",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        self.backend.remote_assets["unexpected-file.bin"] = b"rogue"
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_publish()
+        self.assertIn("Unexpected extra", str(ctx.exception))
+
+        # Case B: duplicate asset names
+        self.backend = _FakeGitHubReleaseBackend()
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": True,
+            "isPrerelease": False,
+            "name": "Release v0.3.0",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        self.backend.remote_assets[self.wheel.name] = self.wheel.read_bytes()
+        self.backend.duplicate_asset_names.append(self.wheel.name)
+        with self.assertRaises(RuntimeError) as ctx2:
+            self._run_publish()
+        self.assertIn("Duplicate", str(ctx2.exception))
+
+    def test_9_incorrect_release_tag_metadata_fails(self) -> None:
+        self.backend.release = {
+            "tagName": "v9.9.9",
+            "isDraft": True,
+            "isPrerelease": False,
+            "name": "Wrong Tag",
+            "url": "https://example.invalid/releases/v9.9.9",
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_publish(tag="v0.3.0")
+        self.assertIn("tag mismatch", str(ctx.exception).lower())
+
+    def test_10_retry_after_simulated_partial_upload_succeeds(self) -> None:
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": True,
+            "isPrerelease": False,
+            "name": "Release v0.3.0",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        # First attempt fails after uploading 2 assets
+        self.backend.fail_upload_after_count = 2
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_publish()
+        self.assertIn("upload", str(ctx.exception).lower())
+        self.assertEqual(len(self.backend.remote_assets), 2)
+        self.assertTrue(self.backend.release["isDraft"])
+
+        # Clear transient failure and retry: must verify 2 uploaded assets, upload remaining 2, & publish
+        self.backend.fail_upload_after_count = None
+        retry_res = self._run_publish()
+        self.assertEqual(retry_res["status"], "recovered_draft_published")
+        self.assertEqual(len(retry_res["verified_existing_assets"]), 2)
+        self.assertEqual(len(retry_res["uploaded_assets"]), 2)
+        self.assertFalse(self.backend.release["isDraft"])
+
+    def test_11_retry_after_completed_publication_is_idempotent(self) -> None:
+        first = self._run_publish()
+        self.assertEqual(first["status"], "created")
+        cmd_count_after_first = len(self.backend.commands)
+
+        second = self._run_publish()
+        self.assertEqual(second["status"], "already_published_verified")
+        later_cmds = self.backend.commands[cmd_count_after_first:]
+        mutating = [
+            c
+            for c in later_cmds
+            if c[:3]
+            in (["gh", "release", "create"], ["gh", "release", "upload"], ["gh", "release", "edit"])
+        ]
+        self.assertEqual(mutating, [])
+
+    def test_12_published_missing_assets_and_preflight_api_error_and_docs(self) -> None:
+        # 12a. Existing published release missing assets must NOT silently mutate published release
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": False,
+            "isPrerelease": False,
+            "name": "Release v0.3.0",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        self.backend.remote_assets[self.wheel.name] = self.wheel.read_bytes()
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_publish()
+        self.assertIn("published release", str(ctx.exception).lower())
+
+        # 12b. Non-404 preflight CLI/network error must fail cleanly without creating a release
+        self.backend = _FakeGitHubReleaseBackend()
+        self.backend.fail_on_view = "HTTP 503 Service Unavailable"
+        with self.assertRaises(RuntimeError) as ctx2:
+            self._run_publish()
+        self.assertIn("preflight", str(ctx2.exception).lower())
+
+        # 12c. Ensure release workflow uses publish-release and never uses --clobber
+        wf_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("scripts/release_verify.py publish-release", wf_text)
+        self.assertNotIn("--clobber", wf_text)
+
+        # 12d. Ensure RELEASE.md documents full recovery guidance
+        doc_text = RELEASE_DOC.read_text(encoding="utf-8")
+        self.assertIn("GitHub Release Publication Failure and Recovery", doc_text)
+        for topic in (
+            "draft release",
+            "partial asset upload",
+            "checksum mismatch",
+            "Safe Workflow Rerun",
+        ):
+            self.assertIn(topic.lower(), doc_text.lower())
+
+    def test_13_initial_creation_partial_upload_leaves_draft_and_retry_recovers(self) -> None:
+        # Initial attempt (no existing release) creates draft cleanly, then fails after 2 uploads
+        self.backend.fail_upload_after_count = 2
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_publish()
+        self.assertIn("Partial upload failure", str(ctx.exception))
+        self.assertIsNotNone(self.backend.release)
+        assert self.backend.release is not None
+        self.assertTrue(self.backend.release["isDraft"])
+        self.assertEqual(len(self.backend.remote_assets), 2)
+
+        # Retry detects intact draft, verifies 2 uploaded checksums, uploads remaining 2, & publishes
+        self.backend.fail_upload_after_count = None
+        retry_res = self._run_publish()
+        self.assertEqual(retry_res["status"], "recovered_draft_published")
+        self.assertEqual(len(retry_res["verified_existing_assets"]), 2)
+        self.assertEqual(len(retry_res["uploaded_assets"]), 2)
+        self.assertFalse(self.backend.release["isDraft"])
+
+    def test_14_failure_during_final_publish_retries_safely_without_reupload(self) -> None:
+        # Initial attempt uploads all 4 assets cleanly, then fails on gh release edit --draft=false
+        self.backend.fail_on_edit = "HTTP 502 finalizing release"
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_publish()
+        self.assertIn("Failed to finalize draft release", str(ctx.exception))
+        self.assertIsNotNone(self.backend.release)
+        assert self.backend.release is not None
+        self.assertTrue(self.backend.release["isDraft"])
+        self.assertEqual(len(self.backend.remote_assets), 4)
+
+        # Clear transient failure and retry: no re-uploads, verifies all 4 assets, publishes cleanly
+        self.backend.fail_on_edit = None
+        upload_count_before = self.backend._upload_calls
+        retry_res = self._run_publish()
+        self.assertEqual(retry_res["status"], "recovered_draft_published")
+        self.assertEqual(len(retry_res["verified_existing_assets"]), 4)
+        self.assertEqual(retry_res["uploaded_assets"], [])
+        self.assertEqual(self.backend._upload_calls, upload_count_before)
+        self.assertFalse(self.backend.release["isDraft"])
+
+    def test_15_prerelease_flag_mismatch_rejected_and_prerelease_tag_accepted(self) -> None:
+        # Stable tag v0.3.0 marked isPrerelease=True must fail validation
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": True,
+            "isPrerelease": True,
+            "name": "Wrong Prerelease Flag",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_publish(tag="v0.3.0")
+        self.assertIn("isPrerelease=False", str(ctx.exception))
+
+        # Prerelease tag v0.3.0-rc.1 marked isPrerelease=False must fail validation
+        self.backend.release = {
+            "tagName": "v0.3.0-rc.1",
+            "isDraft": True,
+            "isPrerelease": False,
+            "name": "Missing Prerelease Flag",
+            "url": "https://example.invalid/releases/v0.3.0-rc.1",
+        }
+        with self.assertRaises(RuntimeError) as ctx2:
+            self._run_publish(tag="v0.3.0-rc.1")
+        self.assertIn("isPrerelease=True", str(ctx2.exception))
+
+        # Fresh prerelease tag v0.3.0-rc.1 creates draft with --prerelease and publishes cleanly
+        self.backend = _FakeGitHubReleaseBackend()
+        res = self._run_publish(tag="v0.3.0-rc.1")
+        self.assertEqual(res["status"], "created")
+        assert self.backend.release is not None
+        self.assertTrue(self.backend.release["isPrerelease"])
+        self.assertFalse(self.backend.release["isDraft"])
 
 
 if __name__ == "__main__":

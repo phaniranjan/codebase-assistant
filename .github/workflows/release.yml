@@ -98,19 +98,12 @@ jobs:
           cd dist/release-bundle/artifacts
           sha256sum -c SHA256SUMS.txt
 
-      - name: Create GitHub Release (no automatic PyPI or Agensi.io upload)
+      - name: Preflight and idempotently publish or recover GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ needs.validate-and-build.outputs.tag }}
-          IS_PRERELEASE: ${{ needs.validate-and-build.outputs.is_prerelease }}
         run: |
-          flags=()
-          if [ "${IS_PRERELEASE}" = "true" ]; then
-            flags+=(--prerelease)
-          fi
-          gh release create "${TAG_NAME}" \
-            dist/release-bundle/artifacts/* \
-            --verify-tag \
-            --title "Release ${TAG_NAME}" \
-            --notes-file dist/release-bundle/RELEASE_NOTES.md \
-            "${flags[@]}"
+          python scripts/release_verify.py publish-release \
+            --tag "${TAG_NAME}" \
+            --artifacts-dir dist/release-bundle/artifacts \
+            --notes-file dist/release-bundle/RELEASE_NOTES.md
