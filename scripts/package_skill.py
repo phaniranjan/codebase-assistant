@@ -334,6 +334,8 @@ def validate_skill_directory(skill_dir: Path) -> ValidationReport:
                     hygiene_errors.append(f"{rp}: matched forbidden secret pattern")
             if "4cfd06b" in content:
                 hygiene_errors.append(f"{rp}: contains stale pre-migration commit pin '4cfd06b'")
+            if "<RELEASE_TAG>" in content:
+                hygiene_errors.append(f"{rp}: contains unresolved '<RELEASE_TAG>' placeholder")
             if p.name in {"SKILL.md", "optional-mcp-mode.md"} and "text-embedding-004" in content:
                 hygiene_errors.append(f"{rp}: contains retired model 'text-embedding-004'")
 

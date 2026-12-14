@@ -39,9 +39,9 @@ A `codebase-assistant` MCP server may also register `propose_code`, `propose_tes
 
 ## 3. Verified Git-Based Installation Procedure
 
-> **Distribution & Release Dependency**: `codebase-assistant` is **not published on PyPI** (installing from PyPI via bare `pip install "codebase-assistant[mcp,ai]"` will fail). Live MCP Mode using `gemini-embedding-2` depends on the core `gemini-embedding-2` migration release on the public GitHub repository (`https://github.com/phaniranjan/codebase-assistant.git`), rather than earlier `v0.1.0` or pre-migration commits. Use the release tag that includes the `gemini-embedding-2` migration (for example `<RELEASE_TAG>` once published).
+> **Distribution & Release Dependency**: `codebase-assistant` is **not published on PyPI** (installing from PyPI via bare `pip install "codebase-assistant[mcp,ai]"` will fail). Live MCP Mode using `gemini-embedding-2` requires release tag **`v0.2.0`** (or later) from the public GitHub repository (`https://github.com/phaniranjan/codebase-assistant.git`), rather than earlier `v0.1.0` or pre-migration commits.
 
-### Option A: Direct Git Install in a Fresh Virtual Environment
+### Option A: Direct Git Install in a Fresh Virtual Environment (Verified)
 Requires **Python >= 3.10** and **Git**:
 
 ```bash
@@ -49,8 +49,8 @@ Requires **Python >= 3.10** and **Git**:
 python3 -m venv .ca-mcp-venv
 source .ca-mcp-venv/bin/activate      # Windows PowerShell: .\.ca-mcp-venv\Scripts\Activate.ps1
 
-# 2. Install from Git pinned to the release tag containing the gemini-embedding-2 migration
-pip install "codebase-assistant[mcp,ai] @ git+https://github.com/phaniranjan/codebase-assistant.git@<RELEASE_TAG>"
+# 2. Install from Git pinned to the v0.2.0 release tag
+pip install "codebase-assistant[mcp,ai] @ git+https://github.com/phaniranjan/codebase-assistant.git@v0.2.0"
 ```
 
 ### Option B: Clone & Editable Install (For Contributors)
@@ -58,7 +58,7 @@ pip install "codebase-assistant[mcp,ai] @ git+https://github.com/phaniranjan/cod
 ```bash
 git clone https://github.com/phaniranjan/codebase-assistant.git
 cd codebase-assistant
-git checkout <RELEASE_TAG>   # use the release tag containing the gemini-embedding-2 migration
+git checkout v0.2.0
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[mcp,ai]"
