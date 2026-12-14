@@ -29,6 +29,7 @@ except ImportError:
     rich_available = False
     console = None
 
+from codebase_assistant import __version__
 from codebase_assistant.agent import (
     AgentConfig,
     AgentCoordinator,
@@ -91,7 +92,7 @@ def print_error(title: str, value: str = ""):
 
 
 @click.group()
-@click.version_option(version="0.1.0")
+@click.version_option(version=__version__)
 def main():
     """Codebase Assistant - RAG-Powered Coding Agent."""
     pass

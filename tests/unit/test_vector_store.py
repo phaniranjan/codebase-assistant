@@ -58,7 +58,7 @@ class TestVectorStore(unittest.TestCase):
             path = Path(temp_dir) / "test_store.json"
             fp = {
                 "provider": "GeminiEmbeddingProvider",
-                "model_name": "gemini-embedding-001",
+                "model_name": "gemini-embedding-2",
                 "dimension": 4,
                 "normalized": True,
             }

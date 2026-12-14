@@ -182,6 +182,22 @@ class MCPBackend:
         canonical = Path(workspace_path).resolve()
         return canonical == target_ws
 
+    def _clear_active_state(self) -> None:
+        """Reset active repository and retrieval state safely."""
+        self.active_repo = None
+        self.cache_dir = None
+        self.is_active_repo_writable = False
+        self.indexer = None
+        self.vector_store = None
+        self.retriever = None
+        self.qa_engine = None
+        self.tool_registry = None
+        self.policy_engine = None
+        self.code_generator = None
+        self.test_generator = None
+        self.agent_coordinator = None
+        self.repair_coordinator = None
+
     def set_active_repository(
         self,
         repository_path: str,
@@ -215,94 +231,119 @@ class MCPBackend:
             except ValueError as e:
                 if "Read-only invariant violation" in str(e):
                     raise
-                self.cache_dir = resolved_cache
+                new_cache_dir = resolved_cache
         else:
             repo_hash = secrets.token_hex(4)
             safe_name = f"{target_path.name}_{repo_hash}"
-            self.cache_dir = (
+            new_cache_dir = (
                 Path(tempfile.gettempdir()).resolve() / "codebase_assistant_mcp" / safe_name
             )
 
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.active_repo = target_path
-        self.is_active_repo_writable = writable
-        if writable:
-            self.writable_workspaces.add(target_path)
-        else:
-            self.writable_workspaces.discard(target_path)
+        new_cache_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Run incremental indexing
-        self.indexer = IncrementalIndexer(self.active_repo, cache_dir=self.cache_dir)
-        manifest = self.indexer.load_manifest()
+        # Stage all indexing, vector sync, and retriever initialization before mutating server state
+        new_indexer = IncrementalIndexer(target_path, cache_dir=new_cache_dir)
+        manifest = new_indexer.load_manifest()
         if manifest is None:
-            self.indexer.index(rebuild=True)
-        chunks = self.indexer.load_chunks()
+            new_indexer.index(rebuild=True)
+        chunks = new_indexer.load_chunks()
         if not chunks:
-            self.indexer.index()
-            chunks = self.indexer.load_chunks()
+            new_indexer.index()
+            chunks = new_indexer.load_chunks()
 
-        # 2. Synchronize embeddings & vector store
-        manager = EmbeddingManager(
-            self.active_repo, cache_dir=self.cache_dir, provider=self.emb_provider
+        # 2. Synchronize embeddings & vector store (auto-rebuild on fingerprint/model/dimension mismatch)
+        new_manager = EmbeddingManager(
+            target_path, cache_dir=new_cache_dir, provider=self.emb_provider
         )
-        self.vector_store = manager.load_vector_store()
-        if self.vector_store.count() == 0:
-            manager.sync(rebuild=True)
-            self.vector_store = manager.load_vector_store()
+        new_vector_store = new_manager.load_vector_store()
+        if (
+            new_vector_store.count() == 0
+            or not new_vector_store.is_valid_fingerprint()
+            or new_vector_store.fingerprint != new_manager.compute_current_fingerprint()
+        ):
+            try:
+                new_manager.sync(rebuild=True)
+                new_vector_store = new_manager.load_vector_store()
+            except Exception as sync_err:
+                if self.active_repo == target_path:
+                    self._clear_active_state()
+                raise RuntimeError(
+                    f"Vector index rebuild failed for '{target_path}': {sync_err}. "
+                    "Existing on-disk cache was preserved and incompatible vectors will not be served."
+                ) from sync_err
 
-        # 3. Initialize hybrid retriever
-        self.retriever = HybridRetriever(
+        # 3. Initialize hybrid retriever (validates fingerprint compatibility)
+        new_retriever = HybridRetriever(
             chunks=chunks,
-            vector_store=self.vector_store,
+            vector_store=new_vector_store,
             embedding_provider=self.emb_provider,
         )
 
         # 4. Initialize QA engine
-        self.qa_engine = CodebaseQAEngine(
-            retriever=self.retriever,
+        new_qa_engine = CodebaseQAEngine(
+            retriever=new_retriever,
             llm_client=self.llm_client,
             default_budget=8192,
         )
 
         # 5. Initialize proposal generators & policy engine
-        self.policy_engine = PolicyEngine(self.active_repo)
-        self.code_generator = CodeProposalGenerator(
-            repository_path=self.active_repo,
-            retriever=self.retriever,
+        new_policy_engine = PolicyEngine(target_path)
+        new_code_generator = CodeProposalGenerator(
+            repository_path=target_path,
+            retriever=new_retriever,
             llm_client=self.llm_client,
         )
-        self.test_generator = TestProposalGenerator(
-            repository_path=self.active_repo,
-            retriever=self.retriever,
+        new_test_generator = TestProposalGenerator(
+            repository_path=target_path,
+            retriever=new_retriever,
             llm_client=self.llm_client,
         )
 
         # 6. Initialize ToolRegistry & Agent Coordinator
-        self.tool_registry = ToolRegistry(
-            repository_path=self.active_repo,
-            retriever=self.retriever,
-            code_generator=self.code_generator,
-            test_generator=self.test_generator,
-            policy_engine=self.policy_engine,
+        new_tool_registry = ToolRegistry(
+            repository_path=target_path,
+            retriever=new_retriever,
+            code_generator=new_code_generator,
+            test_generator=new_test_generator,
+            policy_engine=new_policy_engine,
         )
-        self.agent_coordinator = AgentCoordinator(
-            tool_registry=self.tool_registry,
+        new_agent_coordinator = AgentCoordinator(
+            tool_registry=new_tool_registry,
             llm_client=self.llm_client,
             config=AgentConfig(max_iterations=5, max_reasoning_steps=10, token_budget=8192),
         )
 
         # 7. Initialize Repair Workflow Coordinator (disposable sandbox execution)
         repair_perm_engine = PermissionEngine(auto_approve_consequential=True)
-        self.repair_coordinator = RepairWorkflowCoordinator(
-            repository_path=self.active_repo,
-            code_generator=self.code_generator,
-            test_generator=self.test_generator,
-            retriever=self.retriever,
+        new_repair_coordinator = RepairWorkflowCoordinator(
+            repository_path=target_path,
+            code_generator=new_code_generator,
+            test_generator=new_test_generator,
+            retriever=new_retriever,
             gemini_client=self.llm_client,
-            policy_engine=self.policy_engine,
+            policy_engine=new_policy_engine,
             permission_engine=repair_perm_engine,
             max_retries=3,
         )
+
+        # Commit staged components atomically after all validations pass
+        self.active_repo = target_path
+        self.cache_dir = new_cache_dir
+        self.is_active_repo_writable = writable
+        if writable:
+            self.writable_workspaces.add(target_path)
+        else:
+            self.writable_workspaces.discard(target_path)
+        self.indexer = new_indexer
+        self.vector_store = new_vector_store
+        self.retriever = new_retriever
+        self.qa_engine = new_qa_engine
+        self.policy_engine = new_policy_engine
+        self.code_generator = new_code_generator
+        self.test_generator = new_test_generator
+        self.tool_registry = new_tool_registry
+        self.agent_coordinator = new_agent_coordinator
+        self.repair_coordinator = new_repair_coordinator
 
         logger.info(
             "Active repository set to '%s' (chunks: %d, cache: '%s', writable: %s)",

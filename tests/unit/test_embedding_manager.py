@@ -141,6 +141,43 @@ class TestEmbeddingManager(unittest.TestCase):
         self.assertEqual(report["embedded_chunks"], report["total_chunks"])
         self.assertTrue(self.manager.vector_store.is_valid_fingerprint())
 
+    def test_failed_rebuild_preserves_existing_disk_and_memory_cache(self):
+        """Verify mid-rebuild embedding failure leaves existing cache intact with zero partial writes."""
+        # 1. Seed valid initial index on disk and in memory
+        report1 = self.manager.sync()
+        self.assertGreaterEqual(report1["total_chunks"], 2)
+        orig_bytes = self.manager.vector_store_path.read_bytes()
+        orig_count = self.manager.vector_store.count()
+        orig_fp = dict(self.manager.vector_store.fingerprint)
+
+        # 2. Switch to incompatible v2 provider that fails on batch 2 (batch_size=1)
+        call_count = {"n": 0}
+
+        class PartialFailProvider(MockEmbeddingProvider):
+            def embed_documents(self, documents, titles=None):
+                call_count["n"] += 1
+                if call_count["n"] >= 2:
+                    raise RuntimeError("Simulated mid-rebuild API timeout")
+                return super().embed_documents(documents, titles=titles)
+
+        failing_provider = PartialFailProvider(dimension=128, model_name="mock-embedding-v2")
+        mgr_v2 = EmbeddingManager(
+            repository_path=self.repo_path,
+            cache_dir=self.cache_dir,
+            provider=failing_provider,
+        )
+        mgr_v2.load_vector_store()
+
+        with self.assertRaises(RuntimeError) as ctx:
+            mgr_v2.sync(batch_size=1)
+        self.assertIn("Simulated mid-rebuild API timeout", str(ctx.exception))
+
+        # On-disk cache must be byte-for-byte preserved with no partial replacement
+        self.assertEqual(self.manager.vector_store_path.read_bytes(), orig_bytes)
+        # In-memory store on mgr_v2 must retain original intact cache rather than partial/wiped vectors
+        self.assertEqual(mgr_v2.vector_store.count(), orig_count)
+        self.assertEqual(mgr_v2.vector_store.fingerprint, orig_fp)
+
 
 if __name__ == "__main__":
     unittest.main()

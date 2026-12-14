@@ -49,7 +49,12 @@ class HybridRetriever:
             self.bm25.index(list(chunks.values()))
 
         # Verify that query embedding provider matches vector store fingerprint
-        if self.vector_store.count() > 0 and self.vector_store.is_valid_fingerprint():
+        if self.vector_store.count() > 0:
+            if not self.vector_store.is_valid_fingerprint():
+                raise ValueError(
+                    "Vector store index has a missing or malformed embedding fingerprint. "
+                    "Please run 'codebase-assistant embed --rebuild' to rebuild the index."
+                )
             fp = self.vector_store.fingerprint
             curr_provider = self.embedding_provider.__class__.__name__
             curr_model = self.embedding_provider.model_name
@@ -108,7 +113,7 @@ class HybridRetriever:
 
     def _search_dense_only(self, query: str, top_k: int) -> List[SearchResult]:
         """Perform dense embedding vector search."""
-        query_vector = self.embedding_provider.embed_text(query)
+        query_vector = self.embedding_provider.embed_query(query)
         raw_results = self.vector_store.search(query_vector, top_k=top_k)
         results: List[SearchResult] = []
         for rank, (cid, score) in enumerate(raw_results, start=1):
@@ -138,7 +143,7 @@ class HybridRetriever:
         sparse_scores: Dict[str, float] = {cid: score for cid, score in sparse_hits}
 
         # 2. Dense Vector Search
-        query_vec = self.embedding_provider.embed_text(query)
+        query_vec = self.embedding_provider.embed_query(query)
         dense_hits = self.vector_store.search(query_vec, top_k=candidate_k)
         dense_ranks: Dict[str, int] = {
             cid: rank for rank, (cid, _) in enumerate(dense_hits, start=1)

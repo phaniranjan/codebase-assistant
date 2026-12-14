@@ -17,7 +17,7 @@ flowchart TD
         Parser --> Chunker["Logical Chunker\n(Scope preservation, line bounds, chunk IDs)"]
         Chunker --> Indexer["Incremental Indexer\n(SHA-256 change detection, stale eviction)"]
         Indexer --> LocalIndex[("Local Knowledge Base\n(.codebase_assistant/ manifest + chunks)")]
-        Chunker -.-> EmbedModel["Embedding Provider\n(Gemini text-embedding-004 / Mock)"]
+        Chunker -.-> EmbedModel["Embedding Provider\n(Gemini gemini-embedding-2 / Mock)"]
         EmbedModel -.-> VectorIndex[("Vector Store\n(.codebase_assistant/ cosine index)")]
     end
 
@@ -129,7 +129,7 @@ GEMINI_API_KEY=your_gemini_api_key_here
 
 # Model Selection
 GEMINI_MODEL=gemini-2.5-flash
-GEMINI_EMBEDDING_MODEL=text-embedding-004
+GEMINI_EMBEDDING_MODEL=gemini-embedding-2
 
 # Cache & Storage
 CODEBASE_CACHE_DIR=.codebase_assistant
@@ -340,6 +340,11 @@ Source code, docstrings, commit messages, and test failure logs may contain prom
   ```bash
   codebase-assistant index /path/to/repository --rebuild
   ```
+- Existing vector indexes are fingerprinted by provider, model name, dimension, normalization, and task format (`codebase-assistant` configures `output_dimensionality=768` by default from `gemini-embedding-2`'s 128–3072 range, whose native model default is 3072). If you upgrade or switch embedding models (e.g., to `gemini-embedding-2`) or dimensions, rebuild cached vectors cleanly via:
+  ```bash
+  codebase-assistant embed /path/to/repository --rebuild
+  ```
+  `HybridRetriever` rejects mismatched or un-fingerprinted vector indexes instead of silently mixing incompatible embeddings, and MCP `set_active_repository` automatically triggers re-indexing when a fingerprint mismatch is detected.
 - To specify an external cache directory outside the target repository:
   ```bash
   codebase-assistant index /path/to/repository --cache-dir /tmp/my_cache

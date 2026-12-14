@@ -60,13 +60,16 @@ class EmbeddingManager:
 
     def compute_current_fingerprint(self) -> Dict[str, Any]:
         """Compute the canonical fingerprint for the current embedding configuration."""
-        return {
+        fp: Dict[str, Any] = {
             "provider": self.provider.__class__.__name__,
             "model_name": self.provider.model_name,
             "dimension": self.provider.dimension,
             "normalized": True,
             "prefix_format": "File: {file_path}\nSymbol: {symbol_name}\n\n",
         }
+        if str(self.provider.model_name).startswith("gemini-embedding-2"):
+            fp["task_format"] = "code_retrieval_v1"
+        return fp
 
     def sync(self, rebuild: bool = False, batch_size: int = 32) -> Dict[str, Any]:
         """Synchronize vector store with current chunks on disk incrementally.
@@ -108,6 +111,7 @@ class EmbeddingManager:
             self.vector_store.count() > 0 and (not has_valid_fp or stored_fp != current_fingerprint)
         )
 
+        # Build into a staging VectorStore so failed embeddings/writes never corrupt disk or in-memory cache
         if needs_rebuild:
             if self.vector_store.count() > 0:
                 if not has_valid_fp:
@@ -120,32 +124,47 @@ class EmbeddingManager:
                         stored_fp,
                         current_fingerprint,
                     )
-            self.vector_store.clear()
-            self.vector_store.dimension = self.provider.dimension
-            self.vector_store.fingerprint = current_fingerprint
+            staging_store = VectorStore(
+                dimension=self.provider.dimension,
+                fingerprint=dict(current_fingerprint),
+            )
+        else:
+            staging_store = VectorStore(
+                dimension=self.vector_store.dimension or self.provider.dimension,
+                fingerprint=dict(current_fingerprint),
+            )
+            staging_store._vectors = {k: list(v) for k, v in self.vector_store._vectors.items()}
+            staging_store._metadatas = {k: dict(m) for k, m in self.vector_store._metadatas.items()}
 
         current_chunk_ids = set(chunks.keys())
-        stored_ids = set(self.vector_store._vectors.keys())
+        stored_ids = set(staging_store._vectors.keys())
 
         # 3. Evict stale chunks
         stale_ids = list(stored_ids - current_chunk_ids)
         if stale_ids:
-            self.vector_store.remove(stale_ids)
+            staging_store.remove(stale_ids)
             logger.info("Evicted %d stale vectors from vector store.", len(stale_ids))
 
         # 4. Identify missing or updated chunks
         ids_to_embed: List[str] = []
         texts_to_embed: List[str] = []
+        titles_to_embed: List[Optional[str]] = []
         metadatas_to_embed: List[Dict[str, Any]] = []
 
         for cid, chunk in chunks.items():
-            stored_meta = self.vector_store.get_metadata(cid)
+            stored_meta = staging_store.get_metadata(cid)
             # Re-embed if not in vector store or if content hash changed
             if stored_meta is None or stored_meta.get("content_hash") != chunk.content_hash:
                 ids_to_embed.append(cid)
                 # Form text to embed: prepend symbol name and file path for enhanced semantic context
                 prefix = f"File: {chunk.file_path}\nSymbol: {chunk.symbol_name}\n\n"
                 texts_to_embed.append(prefix + chunk.content)
+                doc_title = (
+                    f"{chunk.file_path} {chunk.symbol_name}"
+                    if chunk.symbol_name
+                    else chunk.file_path
+                )
+                titles_to_embed.append(doc_title)
                 metadatas_to_embed.append(
                     {
                         "chunk_id": cid,
@@ -159,7 +178,7 @@ class EmbeddingManager:
                     }
                 )
 
-        # 5. Generate embeddings in batches
+        # 5. Generate embeddings in batches against staging store only
         if ids_to_embed:
             logger.info(
                 "Generating embeddings for %d chunks using %s...",
@@ -169,14 +188,19 @@ class EmbeddingManager:
             for i in range(0, len(ids_to_embed), batch_size):
                 batch_ids = ids_to_embed[i : i + batch_size]
                 batch_texts = texts_to_embed[i : i + batch_size]
+                batch_titles = titles_to_embed[i : i + batch_size]
                 batch_meta = metadatas_to_embed[i : i + batch_size]
 
-                batch_vectors = self.provider.embed_batch(batch_texts)
-                self.vector_store.add(batch_ids, batch_vectors, batch_meta)
+                if hasattr(self.provider, "embed_documents"):
+                    batch_vectors = self.provider.embed_documents(batch_texts, titles=batch_titles)
+                else:
+                    batch_vectors = self.provider.embed_batch(batch_texts)
+                staging_store.add(batch_ids, batch_vectors, batch_meta)
 
-        # 6. Save vector store with canonical fingerprint
-        self.vector_store.fingerprint = current_fingerprint
-        self.vector_store.save(self.vector_store_path)
+        # 6. Atomically save replacement store, then commit in-memory reference
+        staging_store.fingerprint = current_fingerprint
+        staging_store.save(self.vector_store_path)
+        self.vector_store = staging_store
 
         return {
             "total_chunks": len(chunks),
