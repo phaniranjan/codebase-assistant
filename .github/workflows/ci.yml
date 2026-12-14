@@ -6,6 +6,18 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Pinned external read-only evaluation target commit (phaniranjan/ai-evaluation main).
+  # Update deliberately via PR after verifying golden_dataset.json compatibility.
+  AI_EVALUATION_COMMIT: "69fdf14e9dad7806f4643eaa37cd58b1addd58b6"
+
 jobs:
   test:
     name: Test & Quality Gate (Python ${{ matrix.python-version }})
@@ -17,14 +29,20 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Clone external target repository (ai-evaluation)
+      - name: Clone external target repository at pinned SHA (ai-evaluation)
         run: |
           git clone https://github.com/phaniranjan/ai-evaluation.git ../ai-evaluation
+          git -C ../ai-evaluation checkout --detach "${AI_EVALUATION_COMMIT}"
+          actual_sha="$(git -C ../ai-evaluation rev-parse HEAD)"
+          if [ "${actual_sha}" != "${AI_EVALUATION_COMMIT}" ]; then
+            echo "ai-evaluation SHA mismatch: expected ${AI_EVALUATION_COMMIT}, got ${actual_sha}"
+            exit 1
+          fi
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
@@ -36,11 +54,11 @@ jobs:
 
       - name: Run Black formatting check
         run: |
-          black --check src tests
+          black --check src tests scripts
 
       - name: Run isort import sorting check
         run: |
-          isort --check-only src tests
+          isort --check-only src tests scripts
 
       - name: Run mypy static type analysis
         run: |
@@ -54,6 +72,20 @@ jobs:
         run: |
           pytest tests/unit/test_repair_adversarial.py -v --tb=short
 
+      - name: Validate Repository Q&A skill package & deterministic ZIP
+        run: |
+          python scripts/package_skill.py --skill-dir skills/repository-qa --output-zip /tmp/repository-qa-build1.zip
+          python scripts/package_skill.py --skill-dir skills/repository-qa --output-zip /tmp/repository-qa-build2.zip
+          sha1="$(sha256sum /tmp/repository-qa-build1.zip | awk '{print $1}')"
+          sha2="$(sha256sum /tmp/repository-qa-build2.zip | awk '{print $1}')"
+          echo "Skill ZIP SHA-256 build 1: ${sha1}"
+          echo "Skill ZIP SHA-256 build 2: ${sha2}"
+          if [ "${sha1}" != "${sha2}" ]; then
+            echo "Non-deterministic skill ZIP build detected!"
+            exit 1
+          fi
+          rm -f /tmp/repository-qa-build1.zip /tmp/repository-qa-build2.zip
+
       - name: Execute RAG golden dataset evaluation quality gate
         run: |
           mkdir -p reports
@@ -61,13 +93,32 @@ jobs:
 
       - name: Verify target repository immutability
         run: |
-          cd ../ai-evaluation
-          git status --porcelain
-          test -z "$(git status --porcelain)"
+          actual_sha="$(git -C ../ai-evaluation rev-parse HEAD)"
+          if [ "${actual_sha}" != "${AI_EVALUATION_COMMIT}" ]; then
+            echo "ai-evaluation HEAD changed unexpectedly: ${actual_sha}"
+            exit 1
+          fi
+          git -C ../ai-evaluation status --porcelain
+          test -z "$(git -C ../ai-evaluation status --porcelain)"
 
       - name: Upload test and evaluation reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: evaluation-reports-py${{ matrix.python-version }}
           path: reports/
+
+  ci-gate:
+    name: CI Quality Gate
+    needs: [test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all required CI matrix jobs passed
+        run: |
+          echo "Matrix result: ${{ needs.test.result }}"
+          if [ "${{ needs.test.result }}" != "success" ]; then
+            echo "CI Quality Gate failed because test matrix status was '${{ needs.test.result }}'."
+            exit 1
+          fi
+          echo "All Python matrix jobs, skill packaging checks, security tests, and RAG gates passed."
