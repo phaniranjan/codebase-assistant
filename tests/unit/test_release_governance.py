@@ -331,6 +331,7 @@ class _FakeGitHubReleaseBackend:
         self.duplicate_asset_names: list[str] = []
         self.commands: list[list[str]] = []
         self.fail_on_view: str | None = None
+        self.fail_on_edit: str | None = None
         self.fail_upload_after_count: int | None = None
         self._upload_calls = 0
 
@@ -410,6 +411,8 @@ class _FakeGitHubReleaseBackend:
 
         if cmd[:3] == ["gh", "release", "edit"]:
             assert self.release is not None
+            if self.fail_on_edit:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=self.fail_on_edit)
             if "--draft=false" in cmd:
                 self.release["isDraft"] = False
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -455,7 +458,7 @@ class TestReleasePublicationRecovery(unittest.TestCase):
                 notes_file=self.notes_file,
             )
 
-    def test_1_no_existing_release_creates_normal_release(self) -> None:
+    def test_1_no_existing_release_creates_draft_verifies_then_publishes(self) -> None:
         result = self._run_publish()
         self.assertEqual(result["status"], "created")
         self.assertIsNotNone(self.backend.release)
@@ -467,7 +470,20 @@ class TestReleasePublicationRecovery(unittest.TestCase):
         )
         create_cmds = [c for c in self.backend.commands if c[:3] == ["gh", "release", "create"]]
         self.assertEqual(len(create_cmds), 1)
+        self.assertIn("--draft", create_cmds[0])
         self.assertIn("--verify-tag", create_cmds[0])
+
+        # Publish step (--draft=false) must happen strictly AFTER upload, re-fetch view, and download verification
+        cmd_prefixes = [c[:3] for c in self.backend.commands]
+        idx_create = cmd_prefixes.index(["gh", "release", "create"])
+        idx_upload = cmd_prefixes.index(["gh", "release", "upload"])
+        idx_last_download = (
+            len(cmd_prefixes) - 1 - cmd_prefixes[::-1].index(["gh", "release", "download"])
+        )
+        idx_edit = cmd_prefixes.index(["gh", "release", "edit"])
+        self.assertLess(idx_create, idx_upload)
+        self.assertLess(idx_upload, idx_last_download)
+        self.assertLess(idx_last_download, idx_edit)
 
     def test_2_existing_draft_with_no_assets_uploads_and_publishes(self) -> None:
         self.backend.release = {
@@ -703,6 +719,79 @@ class TestReleasePublicationRecovery(unittest.TestCase):
             "Safe Workflow Rerun",
         ):
             self.assertIn(topic.lower(), doc_text.lower())
+
+    def test_13_initial_creation_partial_upload_leaves_draft_and_retry_recovers(self) -> None:
+        # Initial attempt (no existing release) creates draft cleanly, then fails after 2 uploads
+        self.backend.fail_upload_after_count = 2
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_publish()
+        self.assertIn("Partial upload failure", str(ctx.exception))
+        self.assertIsNotNone(self.backend.release)
+        assert self.backend.release is not None
+        self.assertTrue(self.backend.release["isDraft"])
+        self.assertEqual(len(self.backend.remote_assets), 2)
+
+        # Retry detects intact draft, verifies 2 uploaded checksums, uploads remaining 2, & publishes
+        self.backend.fail_upload_after_count = None
+        retry_res = self._run_publish()
+        self.assertEqual(retry_res["status"], "recovered_draft_published")
+        self.assertEqual(len(retry_res["verified_existing_assets"]), 2)
+        self.assertEqual(len(retry_res["uploaded_assets"]), 2)
+        self.assertFalse(self.backend.release["isDraft"])
+
+    def test_14_failure_during_final_publish_retries_safely_without_reupload(self) -> None:
+        # Initial attempt uploads all 4 assets cleanly, then fails on gh release edit --draft=false
+        self.backend.fail_on_edit = "HTTP 502 finalizing release"
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_publish()
+        self.assertIn("Failed to finalize draft release", str(ctx.exception))
+        self.assertIsNotNone(self.backend.release)
+        assert self.backend.release is not None
+        self.assertTrue(self.backend.release["isDraft"])
+        self.assertEqual(len(self.backend.remote_assets), 4)
+
+        # Clear transient failure and retry: no re-uploads, verifies all 4 assets, publishes cleanly
+        self.backend.fail_on_edit = None
+        upload_count_before = self.backend._upload_calls
+        retry_res = self._run_publish()
+        self.assertEqual(retry_res["status"], "recovered_draft_published")
+        self.assertEqual(len(retry_res["verified_existing_assets"]), 4)
+        self.assertEqual(retry_res["uploaded_assets"], [])
+        self.assertEqual(self.backend._upload_calls, upload_count_before)
+        self.assertFalse(self.backend.release["isDraft"])
+
+    def test_15_prerelease_flag_mismatch_rejected_and_prerelease_tag_accepted(self) -> None:
+        # Stable tag v0.3.0 marked isPrerelease=True must fail validation
+        self.backend.release = {
+            "tagName": "v0.3.0",
+            "isDraft": True,
+            "isPrerelease": True,
+            "name": "Wrong Prerelease Flag",
+            "url": "https://example.invalid/releases/v0.3.0",
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_publish(tag="v0.3.0")
+        self.assertIn("isPrerelease=False", str(ctx.exception))
+
+        # Prerelease tag v0.3.0-rc.1 marked isPrerelease=False must fail validation
+        self.backend.release = {
+            "tagName": "v0.3.0-rc.1",
+            "isDraft": True,
+            "isPrerelease": False,
+            "name": "Missing Prerelease Flag",
+            "url": "https://example.invalid/releases/v0.3.0-rc.1",
+        }
+        with self.assertRaises(RuntimeError) as ctx2:
+            self._run_publish(tag="v0.3.0-rc.1")
+        self.assertIn("isPrerelease=True", str(ctx2.exception))
+
+        # Fresh prerelease tag v0.3.0-rc.1 creates draft with --prerelease and publishes cleanly
+        self.backend = _FakeGitHubReleaseBackend()
+        res = self._run_publish(tag="v0.3.0-rc.1")
+        self.assertEqual(res["status"], "created")
+        assert self.backend.release is not None
+        self.assertTrue(self.backend.release["isPrerelease"])
+        self.assertFalse(self.backend.release["isDraft"])
 
 
 if __name__ == "__main__":

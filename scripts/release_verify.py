@@ -370,13 +370,21 @@ def _verify_existing_release_state(
     release_meta: Dict[str, Any],
     expected_assets: Dict[str, str],
 ) -> Tuple[List[str], List[str]]:
-    """Validate release tag metadata, asset uniqueness, and remote asset SHA-256 checksums.
+    """Validate release tag/prerelease metadata, asset uniqueness, and remote SHA-256 checksums.
 
     Returns (verified_existing_names, missing_expected_names).
     """
     actual_tag = release_meta.get("tagName")
     if actual_tag != tag:
         raise RuntimeError(f"Existing release tag mismatch: expected '{tag}', got '{actual_tag}'.")
+
+    expected_prerelease = "-" in tag[1:]
+    actual_prerelease = release_meta.get("isPrerelease")
+    if not isinstance(actual_prerelease, bool) or actual_prerelease != expected_prerelease:
+        raise RuntimeError(
+            f"Release prerelease flag mismatch for '{tag}': "
+            f"expected isPrerelease={expected_prerelease}, got {actual_prerelease!r}."
+        )
 
     raw_assets = release_meta.get("assets") or []
     asset_names = [a.get("name") for a in raw_assets if isinstance(a, dict) and a.get("name")]
@@ -442,72 +450,61 @@ def publish_or_recover_release(
         raise FileNotFoundError(f"Release notes file missing: '{notes_file}'")
 
     existing = inspect_existing_release(tag)
-    is_prerelease = "-" in tag[1:]
+    expected_prerelease = "-" in tag[1:]
 
-    # Path 1: No release exists -> normal creation + post-create verification
+    # Path 1: No release exists -> create as draft first so partial uploads remain recoverable
+    initial_create = existing is None
     if existing is None:
-        asset_paths = [str((artifacts_dir / name).resolve()) for name in sorted(expected_assets)]
         cmd = [
             "gh",
             "release",
             "create",
             tag,
-            *asset_paths,
+            "--draft",
             "--verify-tag",
             "--title",
             f"Release {tag}",
             "--notes-file",
             str(notes_file.resolve()),
         ]
-        if is_prerelease:
+        if expected_prerelease:
             cmd.append("--prerelease")
 
         create_proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if create_proc.returncode != 0:
             err = (create_proc.stderr or create_proc.stdout or "").strip()
-            raise RuntimeError(f"Failed to create GitHub Release '{tag}': {err}")
+            raise RuntimeError(f"Failed to create draft GitHub Release '{tag}': {err}")
 
         created_meta = inspect_existing_release(tag)
         if created_meta is None:
             raise RuntimeError(
-                f"GitHub Release '{tag}' created cleanly on CLI, but follow-up view returned not found."
+                f"Draft GitHub Release '{tag}' created cleanly on CLI, but follow-up view returned not found."
             )
-        verified_assets, missing = _verify_existing_release_state(
+        verified_existing, missing_names = _verify_existing_release_state(
             tag, created_meta, expected_assets
         )
-        if missing:
-            raise RuntimeError(
-                f"Post-create verification detected missing asset(s) on '{tag}': {missing}"
-            )
-        return {
-            "status": "created",
-            "tag": tag,
-            "url": created_meta.get("url"),
-            "verified_existing_assets": [],
-            "uploaded_assets": verified_assets,
-        }
+        target_meta = created_meta
+    else:
+        # Path 2: Release exists -> validate tag, prerelease, duplicates, extras, and checksums
+        target_meta = existing
+        verified_existing, missing_names = _verify_existing_release_state(
+            tag, existing, expected_assets
+        )
+        if not bool(existing.get("isDraft")):
+            if missing_names:
+                raise RuntimeError(
+                    f"Existing published release '{tag}' is missing expected asset(s): {missing_names}. "
+                    "Refusing to alter an already-published release automatically; manual investigation required."
+                )
+            return {
+                "status": "already_published_verified",
+                "tag": tag,
+                "url": existing.get("url"),
+                "verified_existing_assets": verified_existing,
+                "uploaded_assets": [],
+            }
 
-    # Path 2: Release exists -> validate tag, duplicates, extras, and remote asset checksums
-    is_draft = bool(existing.get("isDraft"))
-    verified_existing, missing_names = _verify_existing_release_state(
-        tag, existing, expected_assets
-    )
-
-    if not is_draft:
-        if missing_names:
-            raise RuntimeError(
-                f"Existing published release '{tag}' is missing expected asset(s): {missing_names}. "
-                "Refusing to alter an already-published release automatically; manual investigation required."
-            )
-        return {
-            "status": "already_published_verified",
-            "tag": tag,
-            "url": existing.get("url"),
-            "verified_existing_assets": verified_existing,
-            "uploaded_assets": [],
-        }
-
-    # Path 3: Existing DRAFT release -> upload only missing assets (never overwrite), re-verify, publish
+    # Path 3 (shared for fresh & recovered drafts): upload only missing assets, verify, then publish
     uploaded: List[str] = []
     if missing_names:
         missing_paths = [str((artifacts_dir / name).resolve()) for name in missing_names]
@@ -524,7 +521,7 @@ def publish_or_recover_release(
             )
         uploaded = list(missing_names)
 
-        # Re-inspect and re-verify complete asset set after upload
+        # Re-fetch metadata and verify all expected asset names and SHA-256 checksums before publishing
         refreshed = inspect_existing_release(tag)
         if refreshed is None:
             raise RuntimeError(f"Draft release '{tag}' disappeared before verification.")
@@ -533,6 +530,7 @@ def publish_or_recover_release(
             raise RuntimeError(
                 f"Post-upload verification failed: asset(s) still missing on '{tag}': {still_missing}"
             )
+        target_meta = refreshed
 
     edit_proc = subprocess.run(
         ["gh", "release", "edit", tag, "--draft=false"],
@@ -545,9 +543,9 @@ def publish_or_recover_release(
         raise RuntimeError(f"Failed to finalize draft release '{tag}': {err}")
 
     return {
-        "status": "recovered_draft_published",
+        "status": "created" if initial_create else "recovered_draft_published",
         "tag": tag,
-        "url": existing.get("url"),
+        "url": target_meta.get("url"),
         "verified_existing_assets": verified_existing,
         "uploaded_assets": uploaded,
     }
