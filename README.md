@@ -392,7 +392,7 @@ The CI workflow (`.github/workflows/ci.yml`) executes on every push and pull req
 
 ## 🔌 Using codebase-assistant from Google Antigravity
 
-`codebase-assistant` v0.2.0 features native integration with Google Antigravity IDE using the **Model Context Protocol (MCP)**. This enables natural-language conversational pair programming directly inside Antigravity without needing to remember CLI commands, flags, or internal tool names.
+`codebase-assistant` (`v0.2.1`, building on `v0.2.0` MCP integration) features native integration with Google Antigravity IDE using the **Model Context Protocol (MCP)**. This enables natural-language conversational pair programming directly inside Antigravity without needing to remember CLI commands, flags, or internal tool names.
 
 ### 1. Integration Architecture
 

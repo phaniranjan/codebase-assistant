@@ -39,7 +39,7 @@ A `codebase-assistant` MCP server may also register `propose_code`, `propose_tes
 
 ## 3. Verified Git-Based Installation Procedure
 
-> **Distribution & Release Dependency**: `codebase-assistant` is **not published on PyPI** (installing from PyPI via bare `pip install "codebase-assistant[mcp,ai]"` will fail). Live MCP Mode using `gemini-embedding-2` requires release tag **`v0.2.0`** (or later) from the public GitHub repository (`https://github.com/phaniranjan/codebase-assistant.git`), rather than earlier `v0.1.0` or pre-migration commits.
+> **Distribution & Release Dependency**: `codebase-assistant` is **not published on PyPI** (installing from PyPI via bare `pip install "codebase-assistant[mcp,ai]"` will fail). Live MCP Mode using `gemini-embedding-2` and direct-read `secret_patterns` enforcement requires release tag **`v0.2.1`** (or later) from the public GitHub repository (`https://github.com/phaniranjan/codebase-assistant.git`), rather than earlier `v0.1.0` or pre-hardening `v0.2.0` tags.
 
 ### Option A: Direct Git Install in a Fresh Virtual Environment (Verified)
 Requires **Python >= 3.10** and **Git**:
@@ -49,8 +49,8 @@ Requires **Python >= 3.10** and **Git**:
 python3 -m venv .ca-mcp-venv
 source .ca-mcp-venv/bin/activate      # Windows PowerShell: .\.ca-mcp-venv\Scripts\Activate.ps1
 
-# 2. Install from Git pinned to the v0.2.0 release tag
-pip install "codebase-assistant[mcp,ai] @ git+https://github.com/phaniranjan/codebase-assistant.git@v0.2.0"
+# 2. Install from Git pinned to the v0.2.1 release tag
+pip install "codebase-assistant[mcp,ai] @ git+https://github.com/phaniranjan/codebase-assistant.git@v0.2.1"
 ```
 
 ### Option B: Clone & Editable Install (For Contributors)
@@ -58,7 +58,7 @@ pip install "codebase-assistant[mcp,ai] @ git+https://github.com/phaniranjan/cod
 ```bash
 git clone https://github.com/phaniranjan/codebase-assistant.git
 cd codebase-assistant
-git checkout v0.2.0
+git checkout v0.2.1
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[mcp,ai]"

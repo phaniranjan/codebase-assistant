@@ -227,7 +227,7 @@ class TestReleaseVerificationScript(unittest.TestCase):
 
     def test_version_consistency_rejects_mismatch(self) -> None:
         with self.assertRaises(ValueError) as ctx:
-            self.rv.verify_version_consistency("v0.2.1", REPO_ROOT)
+            self.rv.verify_version_consistency("v99.99.99", REPO_ROOT)
         self.assertIn("mismatches", str(ctx.exception))
 
     def test_tag_reachability_on_main_vs_unmerged_branch(self) -> None:
