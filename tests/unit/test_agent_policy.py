@@ -135,6 +135,54 @@ class TestPolicyEngine(unittest.TestCase):
         with self.assertRaises(SecurityPolicyError):
             self.policy.validate_patch_targets(invalid_diff)
 
+    def test_validate_source_read_blocks_secret_files_and_symlinks(self):
+        # Normal source file allowed
+        self.assertEqual(
+            self.policy.validate_source_read("src/main.py"),
+            (self.repo_dir / "src" / "main.py").resolve(),
+        )
+
+        # Standard .env, .env.*, and configured secret_patterns blocked
+        secret_rel_paths = [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "nested/.env",
+            "config/staging.env",
+            "certs/server.key",
+            "certs/cert.pem",
+            "ssh/id_rsa",
+            "auth/credentials.json",
+            "config/secrets.yaml",
+            "keys/service.secret",
+        ]
+        for rel in secret_rel_paths:
+            target = self.repo_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("SECRET_VALUE=top-secret\n", encoding="utf-8")
+            with self.assertRaises(SecurityPolicyError, msg=f"Expected block for {rel}"):
+                self.policy.validate_source_read(rel)
+
+        # File with innocent extension containing private key block is blocked
+        key_in_txt = self.repo_dir / "src" / "notes.txt"
+        key_in_txt.write_text(
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(SecurityPolicyError):
+            self.policy.validate_source_read("src/notes.txt")
+
+        # Symlink inside repo pointing to .env must also be blocked
+        env_target = self.repo_dir / ".env"
+        alias_link = self.repo_dir / "src" / "safe_alias.py"
+        try:
+            alias_link.symlink_to(env_target)
+        except (OSError, NotImplementedError):
+            self.skipTest("Symlinks not supported in this environment.")
+
+        with self.assertRaises(SecurityPolicyError):
+            self.policy.validate_source_read("src/safe_alias.py")
+
 
 if __name__ == "__main__":
     unittest.main()

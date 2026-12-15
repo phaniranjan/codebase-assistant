@@ -88,6 +88,23 @@ class TestRepositoryQASkillPackaging(unittest.TestCase):
         sha_b = hashlib.sha256(zip_b.read_bytes()).hexdigest()
         self.assertEqual(sha_a, sha_b)
 
+    def test_zip_archive_order_is_posix_sorted_across_os(self) -> None:
+        """Verify ZIP entries are sorted strictly by ASCII POSIX path regardless of OS rglob order."""
+        out_zip = self.tmp_path / "posix_order" / "repository-qa.zip"
+        # Simulate case-insensitive Windows rglob ordering where 'examples/...' precedes 'SKILL.md'
+        skill_root = SKILL_DIR.resolve()
+        real_files = [p for p in skill_root.rglob("*") if p.is_file()]
+        simulated_win_order = sorted(
+            real_files, key=lambda p: p.relative_to(skill_root).as_posix().lower()
+        )
+        with patch.object(Path, "rglob", return_value=simulated_win_order):
+            rep = self.packager.build_skill_zip(SKILL_DIR, out_zip)
+        self.assertTrue(rep.passed, f"Build failed: {rep.errors}")
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            names = zf.namelist()
+        self.assertEqual(names, sorted(names))
+        self.assertEqual(names[0], "SKILL.md")
+
     def test_yaml_frontmatter_metadata(self) -> None:
         """Verify frontmatter parses cleanly with expected name and non-empty description."""
         skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
@@ -132,6 +149,8 @@ class TestRepositoryQASkillPackaging(unittest.TestCase):
             mcp_doc,
         )
         self.assertIn("`output_dimensionality=768`", mcp_doc)
+        self.assertIn("When `GEMINI_API_KEY` is unset", mcp_doc)
+        self.assertIn("`secret_patterns`", mcp_doc)
 
         checklist = (SKILL_DIR / "references" / "portability-checklist.md").read_text(
             encoding="utf-8"

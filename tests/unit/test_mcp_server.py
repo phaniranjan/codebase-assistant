@@ -730,6 +730,109 @@ class TestMCPServerIntegration(unittest.TestCase):
         search_res = self._call_tool("search_codebase", {"query": "AuthHandler"})
         self.assertIn("No active repository selected", self._get_text(search_res))
 
+    def test_mcp_blocks_direct_reads_and_targeting_of_secret_files(self):
+        """Verify read_source_file, inspect_dependencies, and proposals reject .env and secret_patterns."""
+        (self.repo_dir / ".env").write_text("TOP_SECRET_ENV=do-not-expose-1\n", encoding="utf-8")
+        (self.repo_dir / ".env.production").write_text(
+            "TOP_SECRET_PROD=do-not-expose-2\n", encoding="utf-8"
+        )
+        (self.repo_dir / "nested").mkdir(parents=True, exist_ok=True)
+        (self.repo_dir / "nested" / ".env").write_text(
+            "NESTED_SECRET=do-not-expose-3\n", encoding="utf-8"
+        )
+        (self.repo_dir / "config").mkdir(parents=True, exist_ok=True)
+        (self.repo_dir / "config" / "local.env").write_text(
+            "SUFFIX_SECRET=do-not-expose-4\n", encoding="utf-8"
+        )
+        (self.repo_dir / "certs").mkdir(parents=True, exist_ok=True)
+        (self.repo_dir / "certs" / "server.key").write_text(
+            "KEY_SECRET=do-not-expose-5\n", encoding="utf-8"
+        )
+        (self.repo_dir / "credentials.json").write_text(
+            '{"client_secret": "do-not-expose-6"}\n', encoding="utf-8"
+        )
+        (self.repo_dir / "src" / "sample" / "leak.txt").write_text(
+            "-----BEGIN PRIVATE KEY-----\ndo-not-expose-7\n-----END PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
+
+        self._call_tool(
+            "set_active_repository",
+            {"repository_path": str(self.repo_dir), "cache_dir": str(self.cache_dir)},
+        )
+
+        blocked_paths = [
+            ".env",
+            ".env.production",
+            "nested/.env",
+            "config/local.env",
+            "certs/server.key",
+            "credentials.json",
+            "src/sample/leak.txt",
+        ]
+        for path_arg in blocked_paths:
+            res_text = self._get_text(self._call_tool("read_source_file", {"file_path": path_arg}))
+            self.assertIn("Error", res_text, f"Expected error reading {path_arg}: {res_text}")
+            self.assertNotIn("do-not-expose", res_text)
+
+        # In-repo symlink pointing to .env must also be blocked
+        symlink_path = self.repo_dir / "src" / "sample" / "innocent.py"
+        try:
+            symlink_path.symlink_to(self.repo_dir / ".env")
+            link_text = self._get_text(
+                self._call_tool("read_source_file", {"file_path": "src/sample/innocent.py"})
+            )
+            self.assertIn("Error", link_text)
+            self.assertNotIn("do-not-expose", link_text)
+        except (OSError, NotImplementedError):
+            pass
+
+        # Custom configured secret_patterns must be enforced dynamically
+        with patch.dict(os.environ, {}, clear=False):
+            from codebase_assistant.config import Settings
+
+            custom_settings = Settings(secret_patterns=[".env", "*.vault"])
+            (self.repo_dir / "custom.vault").write_text(
+                "VAULT_SECRET=do-not-expose-custom\n", encoding="utf-8"
+            )
+            with patch(
+                "codebase_assistant.ingestion.scanner.get_settings", return_value=custom_settings
+            ):
+                custom_backend = MCPBackend(is_live=False)
+                custom_server = create_mcp_server(backend=custom_backend)
+                asyncio.run(
+                    custom_server.call_tool(
+                        "set_active_repository",
+                        {"repository_path": str(self.repo_dir), "cache_dir": str(self.cache_dir)},
+                    )
+                )
+                vault_res = self._get_text(
+                    asyncio.run(
+                        custom_server.call_tool("read_source_file", {"file_path": "custom.vault"})
+                    )
+                )
+                self.assertIn("Error", vault_res)
+                self.assertNotIn("do-not-expose-custom", vault_res)
+
+        # inspect_dependencies and proposal tools must also block targeting secret files
+        dep_text = self._get_text(
+            self._call_tool("inspect_dependencies", {"manifest_file": ".env"})
+        )
+        self.assertIn("Error", dep_text)
+        self.assertNotIn("do-not-expose", dep_text)
+
+        prop_text = self._get_text(
+            self._call_tool("propose_code", {"task": "Inspect env", "target_file": ".env"})
+        )
+        self.assertIn("Error", prop_text)
+        self.assertNotIn("do-not-expose", prop_text)
+
+        tprop_text = self._get_text(
+            self._call_tool("propose_tests", {"task": "Test env", "target_file": ".env"})
+        )
+        self.assertIn("Error", tprop_text)
+        self.assertNotIn("do-not-expose", tprop_text)
+
 
 if __name__ == "__main__":
     unittest.main()
