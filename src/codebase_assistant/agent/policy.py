@@ -6,6 +6,7 @@ import shlex
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from codebase_assistant.config import get_settings
 from codebase_assistant.generation.diff_engine import DiffEngine, normalize_rel_path
 from codebase_assistant.ingestion.scanner import RepositoryScanner
 
@@ -75,11 +76,19 @@ class PolicyEngine:
         self,
         repository_path: Path | str,
         secret_patterns: Optional[List[str]] = None,
+        secret_scanner: Optional[RepositoryScanner] = None,
     ) -> None:
         self.repository_path = Path(repository_path).resolve()
-        self._secret_scanner = RepositoryScanner(
-            self.repository_path, secret_patterns=secret_patterns
+        self._explicit_scanner = secret_scanner
+        self._explicit_secret_patterns = (
+            list(secret_patterns) if secret_patterns is not None else None
         )
+        if secret_scanner is not None:
+            self._secret_scanner = secret_scanner
+        else:
+            self._secret_scanner = RepositoryScanner(
+                self.repository_path, secret_patterns=self._explicit_secret_patterns
+            )
 
     def validate_file_access(self, file_path: str | Path) -> Path:
         """Validate that a target file path resolves within the repository root without escaping."""
@@ -91,6 +100,10 @@ class PolicyEngine:
     def validate_source_read(self, file_path: str | Path) -> Path:
         """Validate workspace containment and enforce configured secret-file protections."""
         target = self.validate_file_access(file_path)
+
+        # Keep standalone PolicyEngine aligned with live settings unless explicitly pinned
+        if self._explicit_scanner is None and self._explicit_secret_patterns is None:
+            self._secret_scanner.secret_patterns = list(get_settings().secret_patterns)
 
         candidates: List[Path] = [target.relative_to(self.repository_path)]
         raw_str = str(file_path)

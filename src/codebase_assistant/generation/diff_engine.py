@@ -50,18 +50,25 @@ class DiffEngine:
         """Enforce workspace containment and prevent path traversal and symlink escape attacks."""
         repo = Path(repository_path).resolve()
 
-        # Disallow raw parent references in unnormalized input
-        raw_parts = Path(target_file).parts
-        if ".." in raw_parts:
+        # Disallow raw parent references in unnormalized input (both POSIX and Windows separators)
+        slash_normalized = target_file.replace("\\", "/")
+        if ".." in Path(target_file).parts or ".." in slash_normalized.split("/"):
             raise ValueError(
                 f"Path traversal detected: '{target_file}' attempts to navigate outside repository."
             )
 
-        # Check for absolute or root-anchored paths (e.g. /path or \path or C:\path)
+        # Check for absolute, root-anchored, or Windows drive-letter paths (e.g. /path, \path, C:\path)
         target_p = Path(target_file)
-        is_root_anchored = target_p.is_absolute() or target_file.startswith(("/", "\\"))
+        is_windows_drive = bool(re.match(r"^[A-Za-z]:(?:[\\/]|$)", target_file.strip()))
+        is_root_anchored = (
+            target_p.is_absolute() or target_file.startswith(("/", "\\")) or is_windows_drive
+        )
 
         if is_root_anchored:
+            if is_windows_drive and not target_p.is_absolute():
+                raise ValueError(
+                    f"Path security violation: Absolute path '{target_file}' resolves outside repository boundary '{repo}'."
+                )
             resolved_abs = target_p.resolve()
             try:
                 resolved_abs.relative_to(repo)

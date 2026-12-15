@@ -286,8 +286,8 @@ class MCPBackend:
             default_budget=8192,
         )
 
-        # 5. Initialize proposal generators & policy engine
-        new_policy_engine = PolicyEngine(target_path)
+        # 5. Initialize proposal generators & policy engine (sharing active scanner security rules)
+        new_policy_engine = PolicyEngine(target_path, secret_scanner=new_indexer.scanner)
         new_code_generator = CodeProposalGenerator(
             repository_path=target_path,
             retriever=new_retriever,

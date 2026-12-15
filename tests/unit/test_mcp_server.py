@@ -833,6 +833,76 @@ class TestMCPServerIntegration(unittest.TestCase):
         self.assertIn("Error", tprop_text)
         self.assertNotIn("do-not-expose", tprop_text)
 
+    def test_mcp_policy_shares_active_scanner_and_blocks_case_backslash_symlink_variants(self):
+        """Verify scanner/policy parity plus case, Windows-separator, traversal, and normalized symlink checks."""
+        (self.repo_dir / ".ENV").write_text("CASE_SECRET=do-not-expose-case-1\n", encoding="utf-8")
+        (self.repo_dir / "Sub").mkdir(parents=True, exist_ok=True)
+        (self.repo_dir / "Sub" / ".Env.Local").write_text(
+            "CASE_SECRET=do-not-expose-case-2\n", encoding="utf-8"
+        )
+        (self.repo_dir / "Certs").mkdir(parents=True, exist_ok=True)
+        (self.repo_dir / "Certs" / "API.KEY").write_text(
+            "CASE_SECRET=do-not-expose-case-3\n", encoding="utf-8"
+        )
+
+        self._call_tool(
+            "set_active_repository",
+            {"repository_path": str(self.repo_dir), "cache_dir": str(self.cache_dir)},
+        )
+
+        # Active PolicyEngine must share the exact RepositoryScanner used by IncrementalIndexer
+        assert self.backend.policy_engine is not None
+        assert self.backend.indexer is not None
+        self.assertIs(self.backend.policy_engine._secret_scanner, self.backend.indexer.scanner)
+        self.assertEqual(
+            self.backend.policy_engine._secret_scanner.secret_patterns,
+            self.backend.indexer.scanner.secret_patterns,
+        )
+
+        # Windows separators, traversal, and case variations
+        for variant in (
+            ".ENV",
+            "./.ENV",
+            "Sub\\.Env.Local",
+            ".\\Sub\\.Env.Local",
+            "Certs\\API.KEY",
+            "..\\outside.txt",
+            "src\\..\\..\\.ENV",
+            "C:\\outside\\secret.key",
+        ):
+            res_text = self._get_text(self._call_tool("read_source_file", {"file_path": variant}))
+            self.assertIn("Error", res_text, f"Expected error for {variant}: {res_text}")
+            self.assertNotIn("do-not-expose-case", res_text)
+
+        # Valid Windows-style relative source path still succeeds cleanly
+        ok_win = self._get_text(
+            self._call_tool(
+                "read_source_file",
+                {"file_path": "src\\sample\\auth.py", "start_line": 1, "end_line": 3},
+            )
+        )
+        self.assertIn("AuthHandler", ok_win)
+
+        # Directory and file symlink aliases accessed via normalized relative paths
+        file_alias = self.repo_dir / "src" / "sample" / "env_alias.py"
+        dir_alias = self.repo_dir / "src" / "linked_certs"
+        try:
+            file_alias.symlink_to(self.repo_dir / ".ENV")
+            dir_alias.symlink_to(self.repo_dir / "Certs")
+            for sym_variant in (
+                "./src/sample/env_alias.py",
+                "src\\sample\\env_alias.py",
+                "./src/linked_certs/API.KEY",
+                "src\\linked_certs\\API.KEY",
+            ):
+                sym_res = self._get_text(
+                    self._call_tool("read_source_file", {"file_path": sym_variant})
+                )
+                self.assertIn("Error", sym_res, f"Expected symlink block for {sym_variant}")
+                self.assertNotIn("do-not-expose-case", sym_res)
+        except (OSError, NotImplementedError):
+            pass
+
 
 if __name__ == "__main__":
     unittest.main()
