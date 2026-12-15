@@ -144,8 +144,9 @@ class TestRepositoryQASkillPackaging(unittest.TestCase):
         self.assertNotIn("4cfd06b", skill_text)
         self.assertNotIn("4cfd06b", mcp_doc)
         self.assertNotIn("<RELEASE_TAG>", mcp_doc)
+        self.assertNotIn("@v0.2.0", mcp_doc)
         self.assertIn(
-            "git+https://github.com/phaniranjan/codebase-assistant.git@v0.2.0",
+            "git+https://github.com/phaniranjan/codebase-assistant.git@v0.2.1",
             mcp_doc,
         )
         self.assertIn("`output_dimensionality=768`", mcp_doc)

@@ -172,5 +172,6 @@ Automated workflows **never** publish to PyPI or upload skills to Agensi.io.
 
 | Tag | Commit SHA | Summary & Notes |
 | :--- | :--- | :--- |
+| **`v0.2.1`** | *Pending tag on `main`* | Security & packaging patch release: enforces `PolicyEngine.validate_source_read()` sharing active `RepositoryScanner` (`secret_patterns`, `.env`/`.env.*`, Windows separators/drive paths, case variations, normalized symlinks, and first-4KB private-key header check) across MCP and agent direct reads; updates MCP startup docs for unset `GEMINI_API_KEY`; normalizes cross-platform POSIX ZIP entry ordering; updates `repository-qa` optional MCP install pin to `v0.2.1`. |
 | **`v0.2.0`** | `41888989eab3b7cdebcfca62a7a581958d712800` | Antigravity MCP server integration (11 tools, token-gated writes, sandboxed repair isolation), Gemini Embedding 2 (`gemini-embedding-2`) migration with `types.Content` batching & `code retrieval` asymmetry, atomic vector-cache rebuild safeguards, and version `0.2.0` metadata alignment. *Note: Post-`v0.2.0` PR #11 merged portable `skills/repository-qa/` (`dec26fa`) pinned to `v0.2.0`.* |
 | **`v0.1.0`** | `ee3e2734ad0dd561a98481bb7783689d0b1174b4` | Initial CLI release: AST ingestion & incremental indexer, hybrid FAISS/BM25 retrieval, grounded Gemini Q&A, golden evaluation gates, diff proposals, ReAct coordinator, and disposable repair sandbox. |
