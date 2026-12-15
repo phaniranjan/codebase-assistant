@@ -286,8 +286,8 @@ class MCPBackend:
             default_budget=8192,
         )
 
-        # 5. Initialize proposal generators & policy engine
-        new_policy_engine = PolicyEngine(target_path)
+        # 5. Initialize proposal generators & policy engine (sharing active scanner security rules)
+        new_policy_engine = PolicyEngine(target_path, secret_scanner=new_indexer.scanner)
         new_code_generator = CodeProposalGenerator(
             repository_path=target_path,
             retriever=new_retriever,
@@ -554,8 +554,9 @@ def create_mcp_server(backend: Optional[MCPBackend] = None) -> Any:
             end_line: Optional 1-based end line number.
         """
         try:
-            repo = be.require_active_repo()
-            target_path = DiffEngine.validate_target_path(repo, file_path)
+            be.require_active_repo()
+            assert be.policy_engine is not None
+            target_path = be.policy_engine.validate_source_read(file_path)
             if not target_path.is_file():
                 return f"Error: File does not exist: '{file_path}'"
 
@@ -645,9 +646,10 @@ def create_mcp_server(backend: Optional[MCPBackend] = None) -> Any:
             budget: Token budget for context assembly.
         """
         try:
-            repo = be.require_active_repo()
+            be.require_active_repo()
+            assert be.policy_engine is not None
             assert be.code_generator is not None
-            DiffEngine.validate_target_path(repo, target_file)
+            be.policy_engine.validate_source_read(target_file)
             proposal = be.code_generator.propose(
                 task=task,
                 target_file=target_file,
@@ -693,9 +695,10 @@ def create_mcp_server(backend: Optional[MCPBackend] = None) -> Any:
             budget: Token budget for context assembly.
         """
         try:
-            repo = be.require_active_repo()
+            be.require_active_repo()
+            assert be.policy_engine is not None
             assert be.test_generator is not None
-            DiffEngine.validate_target_path(repo, target_file)
+            be.policy_engine.validate_source_read(target_file)
             proposal = be.test_generator.propose_tests(
                 source_file=target_file,
                 task=task,
@@ -731,10 +734,11 @@ def create_mcp_server(backend: Optional[MCPBackend] = None) -> Any:
             manifest_file: Optional specific manifest path. If omitted, scans common root manifests.
         """
         try:
-            repo = be.require_active_repo()
+            be.require_active_repo()
+            assert be.policy_engine is not None
             assert be.tool_registry is not None
             if manifest_file:
-                DiffEngine.validate_target_path(repo, manifest_file)
+                be.policy_engine.validate_source_read(manifest_file)
             args = {"manifest_file": manifest_file} if manifest_file else {}
             res = be.tool_registry._handle_inspect_dependencies(args)
             return f"### Dependency Manifest Inspection\n\n```\n{res}\n```"

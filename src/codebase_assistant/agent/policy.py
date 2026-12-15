@@ -4,9 +4,11 @@ import os
 import re
 import shlex
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
-from codebase_assistant.generation.diff_engine import DiffEngine
+from codebase_assistant.config import get_settings
+from codebase_assistant.generation.diff_engine import DiffEngine, normalize_rel_path
+from codebase_assistant.ingestion.scanner import RepositoryScanner
 
 
 class SecurityPolicyError(ValueError):
@@ -70,8 +72,23 @@ class PolicyEngine:
         "dd",
     }
 
-    def __init__(self, repository_path: Path | str) -> None:
+    def __init__(
+        self,
+        repository_path: Path | str,
+        secret_patterns: Optional[List[str]] = None,
+        secret_scanner: Optional[RepositoryScanner] = None,
+    ) -> None:
         self.repository_path = Path(repository_path).resolve()
+        self._explicit_scanner = secret_scanner
+        self._explicit_secret_patterns = (
+            list(secret_patterns) if secret_patterns is not None else None
+        )
+        if secret_scanner is not None:
+            self._secret_scanner = secret_scanner
+        else:
+            self._secret_scanner = RepositoryScanner(
+                self.repository_path, secret_patterns=self._explicit_secret_patterns
+            )
 
     def validate_file_access(self, file_path: str | Path) -> Path:
         """Validate that a target file path resolves within the repository root without escaping."""
@@ -79,6 +96,35 @@ class PolicyEngine:
             return DiffEngine.validate_target_path(self.repository_path, str(file_path))
         except ValueError as e:
             raise SecurityPolicyError(f"Workspace boundary violation: {str(e)}") from e
+
+    def validate_source_read(self, file_path: str | Path) -> Path:
+        """Validate workspace containment and enforce configured secret-file protections."""
+        target = self.validate_file_access(file_path)
+
+        # Keep standalone PolicyEngine aligned with live settings unless explicitly pinned
+        if self._explicit_scanner is None and self._explicit_secret_patterns is None:
+            self._secret_scanner.secret_patterns = list(get_settings().secret_patterns)
+
+        candidates: List[Path] = [target.relative_to(self.repository_path)]
+        raw_str = str(file_path)
+        raw_path = Path(raw_str)
+        if not (raw_path.is_absolute() or raw_str.startswith(("/", "\\"))):
+            norm = normalize_rel_path(raw_str)
+            if norm:
+                candidates.append(Path(norm))
+
+        for rel_candidate in candidates:
+            if self._secret_scanner.is_secret_file(rel_candidate):
+                raise SecurityPolicyError(
+                    f"Access denied: '{file_path}' matches a protected secret or credential pattern."
+                )
+
+        if target.is_file() and self._secret_scanner.contains_secret_content(target):
+            raise SecurityPolicyError(
+                f"Access denied: '{file_path}' contains protected private key material."
+            )
+
+        return target
 
     def validate_test_command(self, command: str) -> List[str]:
         """Validate that a test execution command conforms to the strict allowlist.

@@ -213,8 +213,11 @@ def validate_skill_directory(skill_dir: Path) -> ValidationReport:
         report.add_check("Skill Directory", False, f"Not a directory: {root}")
         return report
 
-    # Collect all files under skill_dir
-    all_files: List[Path] = sorted(p for p in root.rglob("*") if p.is_file())
+    # Collect all files under skill_dir in deterministic POSIX order across OSes
+    all_files: List[Path] = sorted(
+        (p for p in root.rglob("*") if p.is_file()),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
     rel_paths = [p.relative_to(root).as_posix() for p in all_files]
     report.file_count = len(rel_paths)
 
@@ -536,7 +539,10 @@ def build_skill_zip(skill_dir: Path, output_zip: Path) -> ValidationReport:
         return dir_report
 
     out_resolved.parent.mkdir(parents=True, exist_ok=True)
-    source_files = sorted(p for p in src_root.rglob("*") if p.is_file())
+    source_files = sorted(
+        (p for p in src_root.rglob("*") if p.is_file()),
+        key=lambda p: p.relative_to(src_root).as_posix(),
+    )
     rel_file_set: Set[str] = set()
 
     with zipfile.ZipFile(out_resolved, "w", compression=zipfile.ZIP_DEFLATED) as zf:

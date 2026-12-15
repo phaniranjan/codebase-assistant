@@ -335,7 +335,7 @@ class ToolRegistry:
 
     def _handle_read_source_file(self, args: Dict[str, Any]) -> str:
         file_path = args.get("file_path", "")
-        target = self.policy_engine.validate_file_access(file_path)
+        target = self.policy_engine.validate_source_read(file_path)
 
         if not target.is_file():
             return f"File not found: '{file_path}'"
@@ -403,7 +403,7 @@ class ToolRegistry:
 
         for name in manifest_names:
             try:
-                validated_path = self.policy_engine.validate_file_access(name)
+                validated_path = self.policy_engine.validate_source_read(name)
             except SecurityPolicyError:
                 logger.warning(
                     "Manifest '%s' violates workspace boundary or escapes via symlink; skipping.",

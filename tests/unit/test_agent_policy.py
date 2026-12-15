@@ -3,8 +3,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from codebase_assistant.agent.policy import PolicyEngine, SecurityPolicyError
+from codebase_assistant.config import Settings
 
 
 class TestPolicyEngine(unittest.TestCase):
@@ -134,6 +136,111 @@ class TestPolicyEngine(unittest.TestCase):
         )
         with self.assertRaises(SecurityPolicyError):
             self.policy.validate_patch_targets(invalid_diff)
+
+    def test_validate_source_read_blocks_secret_files_and_symlinks(self):
+        # Normal source file allowed
+        self.assertEqual(
+            self.policy.validate_source_read("src/main.py"),
+            (self.repo_dir / "src" / "main.py").resolve(),
+        )
+
+        # Standard .env, .env.*, and configured secret_patterns blocked
+        secret_rel_paths = [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "nested/.env",
+            "config/staging.env",
+            "certs/server.key",
+            "certs/cert.pem",
+            "ssh/id_rsa",
+            "auth/credentials.json",
+            "config/secrets.yaml",
+            "keys/service.secret",
+        ]
+        for rel in secret_rel_paths:
+            target = self.repo_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("SECRET_VALUE=top-secret\n", encoding="utf-8")
+            with self.assertRaises(SecurityPolicyError, msg=f"Expected block for {rel}"):
+                self.policy.validate_source_read(rel)
+
+        # File with innocent extension containing private key block is blocked
+        key_in_txt = self.repo_dir / "src" / "notes.txt"
+        key_in_txt.write_text(
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(SecurityPolicyError):
+            self.policy.validate_source_read("src/notes.txt")
+
+        # Symlink inside repo pointing to .env must also be blocked (including normalized relative paths)
+        env_target = self.repo_dir / ".env"
+        alias_link = self.repo_dir / "src" / "safe_alias.py"
+        try:
+            alias_link.symlink_to(env_target)
+        except (OSError, NotImplementedError):
+            self.skipTest("Symlinks not supported in this environment.")
+
+        for alias_variant in (
+            "src/safe_alias.py",
+            "./src/safe_alias.py",
+            "src\\safe_alias.py",
+            ".\\src\\safe_alias.py",
+        ):
+            with self.assertRaises(
+                SecurityPolicyError, msg=f"Expected symlink block for {alias_variant}"
+            ):
+                self.policy.validate_source_read(alias_variant)
+
+    def test_validate_source_read_windows_separators_traversal_and_case_variations(self):
+        # Valid nested source file via Windows backslash separator allowed
+        self.assertEqual(
+            self.policy.validate_source_read("src\\main.py"),
+            (self.repo_dir / "src" / "main.py").resolve(),
+        )
+
+        # Windows-style traversal and drive-letter paths rejected
+        for bad_path in (
+            "..\\outside.py",
+            "src\\..\\..\\.env",
+            "src\\..\\.env",
+            "C:\\outside\\secret.key",
+            "D:/repo/.env",
+            "\\etc\\passwd",
+        ):
+            with self.assertRaises(SecurityPolicyError, msg=f"Expected rejection for {bad_path}"):
+                self.policy.validate_source_read(bad_path)
+
+        # Backslash paths and mixed-case secret filenames rejected
+        case_and_backslash_secrets = [
+            ("nested\\.env", "nested\\.env"),
+            ("config\\PROD.ENV", "config\\PROD.ENV"),
+            (".ENV", ".ENV"),
+            (".Env.Local", "./.Env.Local"),
+            ("CERTS/SERVER.KEY", "CERTS\\SERVER.KEY"),
+            ("Credentials.JSON", "Credentials.JSON"),
+            ("SSH/ID_RSA", "SSH\\ID_RSA"),
+            ("Config/Secrets.Yml", ".\\Config\\Secrets.Yml"),
+        ]
+        for disk_rel, query_rel in case_and_backslash_secrets:
+            target = self.repo_dir / Path(*disk_rel.replace("\\", "/").split("/"))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("SECRET_CASE=hidden\n", encoding="utf-8")
+            with self.assertRaises(
+                SecurityPolicyError, msg=f"Expected case/sep block for {query_rel}"
+            ):
+                self.policy.validate_source_read(query_rel)
+
+    def test_policy_engine_tracks_settings_refresh_when_unpinned(self):
+        (self.repo_dir / "custom.token").write_text("TOKEN=123\n", encoding="utf-8")
+        # Allowed under default settings initially
+        self.policy.validate_source_read("custom.token")
+
+        refreshed = Settings(secret_patterns=[".env", "*.token"])
+        with patch("codebase_assistant.agent.policy.get_settings", return_value=refreshed):
+            with self.assertRaises(SecurityPolicyError):
+                self.policy.validate_source_read("custom.token")
 
 
 if __name__ == "__main__":

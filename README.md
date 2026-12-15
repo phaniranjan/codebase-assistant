@@ -268,7 +268,7 @@ codebase-assistant repair --task "Fix timeout bug" /path/to/repository --report-
 ### 12. `mcp`
 Launch the Model Context Protocol (MCP) server over standard input/output (STDIO) for Google Antigravity conversational IDE integration:
 ```bash
-# Launch MCP server with live Gemini providers (fails fast if GEMINI_API_KEY is missing or invalid):
+# Launch MCP server (uses Live Gemini when GEMINI_API_KEY is set; starts in OFFLINE MOCK if unset):
 codebase-assistant mcp
 
 # Force offline deterministic mock mode (zero network and zero API keys required):
@@ -290,7 +290,7 @@ codebase-assistant-mcp
 The security model is defined strictly around the principle that **target codebases are untrusted and read-only knowledge sources**:
 
 ### 1. Tool Permission Hierarchy & Authorization Tiers
-- **`READ_ONLY`** (`search_codebase`, `read_source_file`, `find_related_tests`, `inspect_dependencies`, `repository_status`, `ask_codebase`): Scoped strictly within the repository workspace. External symlinks and path traversals (`..`) are outright rejected.
+- **`READ_ONLY`** (`search_codebase`, `read_source_file`, `find_related_tests`, `inspect_dependencies`, `repository_status`, `ask_codebase`): Scoped strictly within the repository workspace. External symlinks, path traversals (`..`), `.env`/`.env.*`, configured `secret_patterns`, and private-key headers are rejected during both indexing and direct source reads.
 - **`PROPOSAL`** (`generate_code_proposal`, `generate_test_proposal`, `propose_code`, `propose_tests`): Synthesizes changes entirely in memory as standard unified diffs. Pre-flight parses code with `ast.parse()`. No disk writes.
 - **`CONSEQUENTIAL`** (`run_selected_tests`, `apply_patch`, `apply_approved_patch`): Requires explicit human authorization. In CLI mode, interactive prompts or `--auto-approve` (disposable CI only) are enforced. Over conversational MCP, model-generated confirmations alone cannot bypass authorization.
 
@@ -520,9 +520,10 @@ Once connected, you can talk to the agent naturally:
 ### 7. Troubleshooting Antigravity MCP Integration
 
 - **Fail-Closed Provider Safety**:
-  - By default, if live Gemini mode is enabled but provider initialization fails (missing or invalid API key), `codebase-assistant` fails closed with a `RuntimeError` rather than silently switching to mock mode.
-  - To allow fallback to mock mode, launch with `--allow-fallback`.
-  - To explicitly run offline without network access, launch with `--mock`.
+  - When `GEMINI_API_KEY` is unset and `--mock` is omitted, `MCPBackend` defaults `is_live` to `False` and initializes in `OFFLINE MOCK` mode rather than failing at startup.
+  - When live Gemini mode is enabled (via `GEMINI_API_KEY` or `is_live=True`) and provider initialization fails, `codebase-assistant` fails closed with a `RuntimeError` rather than silently switching to mock mode (note that invalid API keys fail on the first live API request when the lazy client executes).
+  - To allow fallback to mock mode if live initialization fails, launch with `--allow-fallback`.
+  - To explicitly force offline deterministic mock mode, launch with `--mock`.
 - **MCP Protocol Errors / JSON Parsing Failures**:
   - Verify that standard logging goes to `stderr`. Never use `print()` statements on `stdout` in server code or imported utilities.
 - **Tool Timeout on First Run**:

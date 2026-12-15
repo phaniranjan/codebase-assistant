@@ -129,6 +129,21 @@ class TestToolRegistry(unittest.TestCase):
         self.assertFalse(res_bad.success)
         self.assertIn("Security Policy Rejection", res_bad.error)
 
+    def test_read_source_file_blocks_secret_files(self):
+        (self.repo_dir / ".env").write_text("API_SECRET=super-secret-env\n", encoding="utf-8")
+        (self.repo_dir / ".env.local").write_text("LOCAL_SECRET=hidden\n", encoding="utf-8")
+        (self.repo_dir / "certs").mkdir(exist_ok=True)
+        (self.repo_dir / "certs" / "tls.key").write_text("KEY_MATERIAL=hidden\n", encoding="utf-8")
+
+        for secret_rel in (".env", ".env.local", "certs/tls.key"):
+            res = self.registry.execute_tool(
+                ToolCall(tool_name="read_source_file", arguments={"file_path": secret_rel})
+            )
+            self.assertFalse(res.success, f"Expected {secret_rel} read to be rejected")
+            self.assertIn("Security Policy Rejection", res.error or "")
+            self.assertNotIn("super-secret-env", res.output)
+            self.assertNotIn("hidden", res.output)
+
     def test_find_related_tests(self):
         call = ToolCall(tool_name="find_related_tests", arguments={"symbol_or_path": "calc"})
         res = self.registry.execute_tool(call)
